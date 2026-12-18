@@ -1,6 +1,6 @@
 [package]
 name = "jarvis-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Jarvis for Windows: a voice and text agent that sees the screen and acts in any app"
 
