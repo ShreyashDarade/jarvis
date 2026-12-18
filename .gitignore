@@ -1,31 +1,54 @@
-# Build output
-*.exe
-backend/jarvis.exe
+# ---- Rust (desktop/) ----
+# Build output. Cargo.lock is committed: this is an application.
+/desktop/target/
+**/*.rs.bk
+*.pdb
 
-# Runtime data: audit log and the workspace tools read/write at runtime
-jarvis_audit.log
-workspace/*
-!workspace/.gitkeep
+# ---- Go (backend/) ----
+/backend/jarvis.exe
+/backend/vendor/
 
-# Python
+# ---- Python (ai/) ----
 __pycache__/
-*.pyc
-.pytest_cache/
+*.py[cod]
 *.egg-info/
+.pytest_cache/
 .venv/
 venv/
 
-# Go
-backend/vendor/
+# ---- Build artefacts and packages ----
+*.exe
+*.msi
+*.dll
+/dist/
+/out/
 
-# Editors / OS
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+# ---- Runtime data ----
+# The desktop app keeps its data in %LOCALAPPDATA%\Jarvis, outside the repo.
+jarvis_audit.log
+*.log
+/workspace/*
+!/workspace/.gitkeep
 
-# Local env overrides (API keys, local-only settings) - never commit real secrets
+# ---- Secrets ----
+# API keys and local overrides. Never commit real keys.
 .env
 .env.*
 !.env.example
-*.egg-info/
+*.pem
+*.key
+
+# ---- Editors, tools and OS ----
+.vscode/
+.idea/
+*.swp
+.taste-skill/
+.playwright-mcp/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Local research notes (kept out of the repo) ----
+COMBINED_FEATURES_JARVIS_SKYDIVE_FREEFALL.md
+JARVIS_VS_SKYDIVE_GAP_ANALYSIS.md
+SKYDIVE_REVERSE_ENGINEERING_AND_JARVIS_BLUEPRINT.md

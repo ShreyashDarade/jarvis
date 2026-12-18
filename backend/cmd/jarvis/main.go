@@ -19,15 +19,19 @@ import (
 	"jarvis/backend/internal/gateway"
 	"jarvis/backend/internal/httpapi"
 	"jarvis/backend/internal/killswitch"
+	"jarvis/backend/internal/logx"
 	"jarvis/backend/internal/security"
 	"jarvis/backend/internal/supervisor"
 )
 
 func main() {
+	cfg := config.FromEnv() // also loads the repo-root .env without overriding the real environment
 	if os.Getenv("OPENAI_API_KEY") == "" {
-		log.Fatal("OPENAI_API_KEY is not set in the environment")
+		log.Fatal("OPENAI_API_KEY is not set in the environment or the repo-root .env")
 	}
-	cfg := config.FromEnv()
+	lg, closeLog := logx.New(cfg.GatewayLog)
+	defer closeLog()
+	lg.Info("gateway starting", "port", cfg.Port, "ai_port", cfg.AIPort, "root", cfg.Root, "log", cfg.GatewayLog)
 
 	webToken, err := security.NewToken()
 	check(err)
@@ -36,18 +40,22 @@ func main() {
 
 	ai := &supervisor.PythonService{Exe: cfg.PythonExe, Dir: cfg.AIDir, Port: cfg.AIPort, Secret: aiSecret}
 	check(ai.Start())
+	lg.Info("AI service started")
 
 	sw := killswitch.New(&killswitch.FileAuditor{Path: cfg.AuditLog}, os.Exit, ai, supervisor.SandboxReaper{})
+	sw.Log = lg
 
 	proxy := gateway.NewProxy(func(ctx context.Context) (*websocket.Conn, error) {
 		c, _, err := websocket.Dial(ctx, ai.URL(), nil)
 		return c, err
 	})
+	proxy.SetLogger(lg)
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Guard:    security.NewGuard(webToken, cfg.Port),
 		Frontend: os.DirFS(cfg.FrontendDir),
 		Proxy:    proxy,
 		Killer:   sw,
+		Log:      lg,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -65,7 +73,11 @@ func main() {
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 	}
 	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-	log.Fatal(srv.ListenAndServe())
+	lg.Info("listening", "addr", addr)
+	err = srv.ListenAndServe()
+	lg.Error("server stopped", "err", err.Error())
+	closeLog()
+	log.Fatal(err)
 }
 
 func check(err error) {

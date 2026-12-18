@@ -2,62 +2,67 @@
 import asyncio
 import sys
 
+from . import logsetup
 from .adapters.audit_file import FileAuditLog
-from .adapters.client_approver import ClientApprover
-from .adapters.openai_live import LiveSettings, OpenAILiveTransport
+from .adapters.openai_live import LiveSettings, OpenAILiveTransport, OpenAIRealtimeTransport
 from .adapters.openai_responses import OpenAIResponsesClient
-from .adapters.ws_server import AIServer, Built, WebSocketSink
+from .adapters.ws_server import AIServer, WebSocketSink
 from .agents.catalog import AgentCatalog, AgentSpec
 from .agents.runner import AgentRunner
+from .application.control import Controller
 from .application.session import AssistantSession
 from .application.tool_executor import ToolExecutor
-from .application.permissions import PermissionsController
 from .config import Settings
-from .policy.approval import SessionPolicy
+from .models import Choice, ModelCatalog, transport_kind
+from .policy.store import SetupStore
 from .prompts import ANALYST_INSTRUCTIONS, CODER_INSTRUCTIONS, Capabilities, backend_instructions, live_instructions
 from .sandbox.docker_sandbox import DockerSandbox
 from .tools.apps import FindApps, OpenApp, StartMenuIndex
 from .tools.code import CreateTool, RunCode
 from .tools.delegate import DelegateTask
+from .tools.file_ops import FileOps
 from .tools.files import ListFiles, ReadFile, WriteFile
 from .tools.launchers import OpenUrl
 from .tools.registry import ToolRegistry
 from .tools.shell import RunShellCommand
-from .tools.system import SystemInfo
+from .tools.system import Clipboard, ListProcesses, SystemInfo, Volume
 from .tools.system_files import ReadSystemFile, WriteSystemFile
+from .tools.windows_manage import ListWindows, ManageWindow
 from .tools.workspace import Workspace
 from .tools.windows_ui import ClickInWindow, FocusWindow, InspectActiveWindow, PressKeyInWindow, ReadScreen, TypeInWindow, Win32Desktop
 
 # What the voice model may call directly. Code execution is reachable only through the coder agent.
 BASE_LIVE_TOOLS = ("open_app", "find_apps", "open_url", "list_files", "read_file", "write_file",
-                   "read_system_file", "write_system_file", "run_shell_command", "system_info", "delegate_task")
+                   "read_system_file", "write_system_file", "file_ops", "run_shell_command", "system_info",
+                   "list_processes", "clipboard", "volume", "delegate_task")
+WINDOW_LIVE_TOOLS = ("inspect_active_window", "focus_window", "list_windows", "manage_window", "read_screen",
+                     "click_in_window", "type_in_window", "press_key_in_window")
+AGENT_FILE_TOOLS = ("list_files", "read_file", "write_file", "read_system_file", "write_system_file")
 
 
 def main() -> None:
     settings = Settings.from_env()
+    log = logsetup.setup_logging(settings.log_file)
+    log.info("AI service starting (windows_ui_control=%s)", settings.windows_ui_control)
     if not settings.api_key:
-        sys.exit("OPENAI_API_KEY is not set in the environment")
+        sys.exit("OPENAI_API_KEY is not set in the environment or the repo-root .env")
     if not settings.secret:
         sys.exit("JARVIS_AI_SECRET is not set (the Go gateway provides it)")
 
     audit = FileAuditLog(settings.audit_log)
+    store = SetupStore(settings.state_dir)
+    log.info("settings file: %s (setup done: %s)", store.path, store.is_setup)
     workspace = Workspace(settings.workspace)
     sandbox = DockerSandbox(settings.sandbox_image, workspace=workspace.root)
     if sandbox.available():
+        log.info("sandbox: Docker ready (%s)", settings.sandbox_image)
         print(f"Sandbox: Docker ready ({settings.sandbox_image})", flush=True)
     else:
+        log.info("sandbox: Docker not available, code execution disabled")
         print("Sandbox: Docker not available - code execution is DISABLED (it will not run unisolated)", flush=True)
 
-    catalog = AgentCatalog(
-        [
-            AgentSpec("coder", CODER_INSTRUCTIONS, settings.code_model,
-                      ("run_code", "create_tool", "list_files", "read_file", "write_file", "read_system_file", "write_system_file"), include_dynamic=True),
-            AgentSpec("analyst", ANALYST_INSTRUCTIONS, settings.backend_model, ("list_files", "read_file", "read_system_file")),
-        ],
-        adhoc_model=settings.backend_model,
-        adhoc_tools=("list_files", "read_file", "read_system_file"),
-    )
     models = OpenAIResponsesClient(settings.api_key)
+    catalog = ModelCatalog(settings.api_key, settings.anthropic_key, settings.gemini_key)
 
     # Each browser session gets its own registry so dynamic tools never leak between sessions.
     apps = StartMenuIndex()  # shared: the app list is cached for a few minutes
@@ -65,48 +70,59 @@ def main() -> None:
     if settings.windows_ui_control:
         try:
             desktop = Win32Desktop()
+            log.info("windows UI control: on")
             print("Windows UI control: ON (desktop apps, windows, OCR screen reading and input)", flush=True)
         except RuntimeError as e:
+            log.warning("windows UI control unavailable: %s", e)
             print(f"Windows UI control: unavailable ({e})", flush=True)
     else:
         print("Windows UI control: off", flush=True)
-    live_tools = BASE_LIVE_TOOLS + (("inspect_active_window", "focus_window", "read_screen", "click_in_window", "type_in_window", "press_key_in_window") if desktop else ())
-
-    caps = Capabilities(windows_ui=bool(desktop), code=sandbox.available())
+    live_tools = BASE_LIVE_TOOLS + (WINDOW_LIVE_TOOLS if desktop else ())
 
     def make_registry() -> ToolRegistry:
         reg = ToolRegistry([
-            OpenApp(apps, desktop=desktop), FindApps(apps), OpenUrl(), SystemInfo(),
+            OpenApp(apps, desktop=desktop), FindApps(apps), OpenUrl(), SystemInfo(), ListProcesses(), Clipboard(), Volume(),
             ListFiles(workspace), ReadFile(workspace), WriteFile(workspace),
-            ReadSystemFile(), WriteSystemFile(), RunShellCommand(), RunCode(sandbox),
+            ReadSystemFile(), WriteSystemFile(), FileOps(), RunShellCommand(), RunCode(sandbox),
         ])
         if desktop:
-            reg.register(InspectActiveWindow(desktop))
-            reg.register(FocusWindow(desktop))
-            reg.register(ReadScreen(desktop))
-            reg.register(ClickInWindow(desktop))
-            reg.register(TypeInWindow(desktop))
-            reg.register(PressKeyInWindow(desktop))
+            for tool in (InspectActiveWindow(desktop), FocusWindow(desktop), ListWindows(desktop), ManageWindow(desktop),
+                         ReadScreen(desktop), ClickInWindow(desktop), TypeInWindow(desktop), PressKeyInWindow(desktop)):
+                reg.register(tool)
         reg.register(CreateTool(reg, sandbox))
         return reg
 
-
-    def build(sink: WebSocketSink) -> Built:
-        reg = make_registry()
-        approver = ClientApprover(sink)
-        policy = SessionPolicy(1)  # the UI's start message sets the real level
-        executor = ToolExecutor(reg, policy, approver, audit)
-        reg.register(DelegateTask(catalog, AgentRunner(models, executor, reg, audit)))
-        transport = OpenAILiveTransport(
-            LiveSettings(settings.api_key, settings.backend_model, settings.voice, reg.schemas(live_tools),
-                         live_instructions(caps), backend_instructions(caps))
+    def build(sink: WebSocketSink, choice: Choice) -> AssistantSession:
+        policy = store.policy   # fixed for the session: it only changes through Run setup again
+        caps = Capabilities(windows_ui=bool(desktop), code=sandbox.available(), **policy.as_dict())
+        agents = AgentCatalog(
+            [
+                AgentSpec("coder", CODER_INSTRUCTIONS, choice.code,
+                          ("run_code", "create_tool", "file_ops") + AGENT_FILE_TOOLS, include_dynamic=True),
+                AgentSpec("analyst", ANALYST_INSTRUCTIONS, choice.backend, ("list_files", "read_file", "read_system_file")),
+            ],
+            adhoc_model=choice.backend,
+            adhoc_tools=("list_files", "read_file", "read_system_file"),
         )
-        return Built(AssistantSession(transport, executor, sink, audit), approver,
-                     PermissionsController(policy, sink, audit))
+        reg = make_registry()
+        executor = ToolExecutor(reg, store, audit)
+        reg.register(DelegateTask(agents, AgentRunner(models, executor, reg, audit)))
+        kind = transport_kind(choice.voice)
+        log.info("building session: voice=%s (%s) backend=%s code=%s transcribe=%s policy=%s",
+                 choice.voice, kind, choice.backend, choice.code, choice.transcribe or "-", policy.as_dict())
+        live = LiveSettings(
+            settings.api_key, choice.voice, choice.backend, settings.voice, reg.schemas(live_tools),
+            live_instructions(caps), backend_instructions(caps), choice.transcribe,
+            direct_instructions=live_instructions(caps, direct=True),
+        )
+        transport = OpenAILiveTransport(live) if kind == "live" else OpenAIRealtimeTransport(live)
+        return AssistantSession(transport, executor, sink, audit)
 
-    greeting = [{"type": "sandbox", "available": sandbox.available(), "image": settings.sandbox_image},
-                {"type": "windows_ui", "available": bool(desktop)}]
-    server = AIServer("127.0.0.1", settings.port, settings.secret, build, audit, greeting)
+    facts = {"sandbox": {"available": sandbox.available(), "image": settings.sandbox_image},
+             "windows_ui": bool(desktop)}
+    controller = Controller(store, catalog, {"voice": settings.voice_model, "backend": settings.backend_model,
+                                             "code": settings.code_model}, facts)
+    server = AIServer("127.0.0.1", settings.port, settings.secret, controller, build, audit)
     asyncio.run(server.serve_forever())
 
 

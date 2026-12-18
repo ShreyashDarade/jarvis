@@ -1,23 +1,34 @@
-// Typed wrapper over the gateway WebSocket.
+// Typed wrapper over the gateway WebSocket. One socket per page view; it stays open between voice
+// sessions so setup, models and UI-click logging work before and after a session.
 export class Gateway {
   constructor(token, handlers) {
     this.handlers = handlers; // one handler per server event type, plus close
+    this.queue = [];          // ui_log lines produced while the socket was still connecting
     this.ws = new WebSocket(`ws://${location.host}/ws?token=${encodeURIComponent(token)}`);
+    this.opened = new Promise((resolve, reject) => {
+      this.ws.onopen = () => { this.queue.splice(0).forEach((m) => this.send(m)); resolve(this); };
+      this.ws.onerror = () => reject(new Error("could not reach the Jarvis gateway"));
+    });
+    this.opened.catch(() => {});
     this.ws.onmessage = (e) => {
       const m = JSON.parse(e.data);
       this.handlers[m.type]?.(m);
     };
     this.ws.onclose = () => this.handlers.close?.();
   }
-  onOpen(fn) { this.ws.onopen = fn; }
-  send(msg) { if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg)); }
-  start(mode) { this.send({ type: "start", mode }); }
-  setMode(mode) { this.send({ type: "set_mode", mode }); }
+  get open() { return this.ws.readyState === WebSocket.OPEN; }
+  send(msg) { if (this.open) this.ws.send(JSON.stringify(msg)); }
+  hello() { this.send({ type: "hello" }); }
+  start() { this.send({ type: "start" }); }
   audio(data) { this.send({ type: "audio", data }); }
-  approve(id, approved) { this.send({ type: "approval", id, approved }); }
-  grant(tools) { this.send({ type: "grant", tools }); }   // an empty list revokes everything
   stop() { this.send({ type: "stop" }); }
-
+  setup(policy) { this.send({ type: "setup", policy }); }
+  setModels(choice) { this.send({ type: "set_models", ...choice }); }
+  refreshModels() { this.send({ type: "refresh_models" }); }
+  uiLog(event, target = "", detail = "") {
+    const m = { type: "ui_log", event, target: String(target).slice(0, 80), detail: String(detail).slice(0, 120) };
+    if (this.open) this.send(m); else if (this.queue.length < 100) this.queue.push(m);
+  }
 }
 
 export async function kill(token) {

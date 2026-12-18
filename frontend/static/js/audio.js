@@ -44,11 +44,19 @@ export class Microphone {
 export class Speaker {
   /** onActive() fires when playback starts, onIdle() when the queued audio has finished. */
   constructor(ctx, { onActive, onIdle }) {
-    this.ctx = ctx; this.next = 0; this.onActive = onActive; this.onIdle = onIdle; this.timer = null;
+    this.ctx = ctx; this.next = 0; this.onActive = onActive; this.onIdle = onIdle; this.timer = null; this.sources = new Set();
     this.meter = makeMeter(ctx);
     this.meter.analyser.connect(ctx.destination);
   }
   level() { return this.meter.level(); }
+  /** The user started talking over the reply: drop everything queued. */
+  stop() {
+    for (const src of this.sources) { try { src.stop(); } catch (_) { /* already ended */ } }
+    this.sources.clear();
+    this.next = 0;
+    clearTimeout(this.timer);
+    this.onIdle();
+  }
   play(b64) {
     const raw = atob(b64);
     const f32 = new Float32Array(raw.length / 2);
@@ -63,6 +71,8 @@ export class Speaker {
     src.connect(this.meter.analyser);
     this.next = Math.max(this.next, this.ctx.currentTime);
     src.start(this.next);
+    this.sources.add(src);
+    src.onended = () => this.sources.delete(src);
     this.next += buf.duration;
 
     this.onActive();

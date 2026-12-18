@@ -5,7 +5,7 @@ Concrete implementations live in `tools/`, `policy/`, `sandbox/` and `adapters/`
 from __future__ import annotations
 
 import enum
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Protocol
 
 
@@ -14,36 +14,18 @@ class Risk(enum.Enum):
     CHANGE = "change"   # changes the machine or leaves it (opens apps, writes files, runs code, ...)
 
 
-@dataclass(frozen=True)
-class ApprovalRequest:
-    tool: str
-    args: dict[str, Any] = field(default_factory=dict)
-
-
 class Tool(Protocol):
     """`run` may be a plain function (executed in a worker thread) or a coroutine function."""
     name: str
     description: str
     parameters: dict[str, Any]   # JSON schema
     risk: Risk
-    # Tools that manipulate the live desktop may opt out of every session-level
-    # shortcut.  This keeps the approval decision attached to the exact target
-    # and payload the user sees.
-    always_approve: bool
 
     def run(self, args: dict[str, Any]) -> Any: ...
 
 
-class ApprovalPolicy(Protocol):
-    def requires_approval(self, tool: Tool) -> bool: ...
-
-
-class Approver(Protocol):
-    async def approve(self, request: ApprovalRequest) -> bool: ...
-
-
 class ToolInvoker(Protocol):
-    """Runs a tool call with approval, execution and audit. Agents call tools only through this."""
+    """Runs a tool call through the safety gate, execution and audit. Agents call tools only through this."""
     async def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]: ...
 
 

@@ -1,4 +1,4 @@
-"""Host shell execution tool with mandatory human approval."""
+"""Host shell execution tool. Gated by the one-time setup policy and the hard denies in policy/safety.py."""
 from __future__ import annotations
 
 import subprocess
@@ -12,8 +12,8 @@ MAX_OUTPUT = 8000
 class RunShellCommand:
     name = "run_shell_command"
     description = (
-        "Run a shell command (PowerShell / cmd) on the host Windows system. "
-        "Every command requires explicit user approval before execution."
+        "Run a shell command (PowerShell) on the host Windows system and return its output. "
+        "Destructive commands are always refused."
     )
     parameters = {
         "type": "object",
@@ -24,7 +24,6 @@ class RunShellCommand:
         "additionalProperties": False,
     }
     risk = Risk.CHANGE
-    always_approve = True
 
     def run(self, args: dict[str, Any]) -> dict[str, Any]:
         cmd = str(args.get("command", "")).strip()

@@ -166,10 +166,10 @@ func TestProxyRelaysAllowedAndRejectsUnknownMessages(t *testing.T) {
 	}
 
 	// Permission messages are allowed through.
-	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"grant","tools":["open_app"]}`)); err != nil {
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"get_state"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if m := <-got; !strings.Contains(m, `"grant"`) {
+	if m := <-got; !strings.Contains(m, `"get_state"`) {
 		t.Fatalf("AI got %q", m)
 	}
 	_, _, _ = c.Read(ctx) // the fake AI's reply to it

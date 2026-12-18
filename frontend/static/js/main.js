@@ -3,9 +3,8 @@ import { Hud } from "./hud.js";
 import { Gateway, kill } from "./socket.js";
 import { ui } from "./ui.js";
 
-const APPROVAL_TIMEOUT_S = 120; // matches the AI service
 const token = window.JARVIS_TOKEN;
-let gateway, ctx, mic, speaker, state = "idle";
+let gateway, ctx, mic, speaker, state = "idle", appState = null, killed = false, retry = 0;
 const current = { user: null, assistant: null };
 
 const hud = new Hud(document.getElementById("hud"), () => Math.max(mic?.level() ?? 0, speaker?.level() ?? 0));
@@ -17,6 +16,8 @@ function setState(next, detail) {
   hud.setState(next);
 }
 const live = () => ["listening", "speaking", "working"].includes(state);
+const sessionOpen = () => state !== "idle" && state !== "stopped";
+const log = (event, target, detail) => gateway?.uiLog(event, target, detail);
 
 function transcript({ role, delta }) {
   const other = role === "user" ? "assistant" : "user";
@@ -44,7 +45,76 @@ function takeDescription(tool) {
   return i >= 0 ? inFlight.splice(i, 1)[0].desc : tool.replaceAll("_", " ");
 }
 
+function endSession() {
+  mic?.stop();
+  ctx?.close();
+  mic = speaker = null;
+  inFlight.length = 0;
+  ui.setSession(false);
+  setState("idle");
+  current.user = current.assistant = null;
+}
+
+// ---- the gateway socket: opened at page load, reopened after a session ends --------------------------------
+const handlers = {
+  state: (m) => {
+    appState = m;
+    ui.showPolicy(m.policy);
+    ui.showModels(m);
+    ui.setSandbox(m.sandbox?.available);
+    ui.setWindowsUi(m.windows_ui);
+    if (!m.setup) { log("setup", "shown", "first run"); ui.showSetup(m.policy, false); }
+    else if (!rerunOpen) ui.hideSetup();
+  },
+  setup_required: () => ui.showSetup(appState?.policy, false),
+  status: (m) => {
+    if (m.state === "ready") { ui.setSession(true); setState("listening", "Go ahead, I'm listening."); }
+    else if (m.state === "connecting") setState("connecting");
+    else if (m.state === "closed" && sessionOpen()) gateway?.stop(); // the upstream model ended the session
+  },
+  audio: (m) => speaker?.play(m.data),
+  interrupt: () => speaker?.stop(),
+  transcript,
+  tool_call: (m) => {
+    const desc = describe(m.tool, m.args);
+    inFlight.push({ tool: m.tool, desc });
+    setState("working", desc);
+  },
+  tool_result: (m) => {
+    const desc = takeDescription(m.tool);
+    if (m.ok) ui.note(m.summary || `${desc}: done`, "done");
+    else if (m.skipped) ui.note(`${desc}: ${(m.error || "skipped").replace(/\s*Do not retry.*$/i, "")}`, "warn skipped");
+    else ui.note(`${m.summary || `${desc}: ${(m.error || "didn't work").replace(/[.\s]+$/, "")}`}. Jarvis may try another way.`, "warn");
+    setState("listening", "Go ahead, I'm listening.");
+  },
+  error: (m) => { ui.note(m.message, "error"); log("error-shown", "", m.message); ui.setBusy(false); if (state === "connecting") { endSession(); } },
+  close: () => {
+    log("socket", "closed");
+    if (killed) return;
+    if (sessionOpen()) endSession();
+    const wait = Math.min(5000, 400 * 2 ** retry++);
+    setTimeout(() => connect().catch(() => {}), wait);
+  },
+};
+let rerunOpen = false; // the user pressed Run setup again and has not saved or cancelled yet
+
+async function connect() {
+  gateway = new Gateway(token, handlers);
+  await gateway.opened;
+  retry = 0;
+  gateway.uiLog("socket", "open", location.pathname);
+  gateway.hello();
+  return gateway;
+}
+
+async function ensureGateway() {
+  if (gateway?.open) return gateway;
+  return connect();
+}
+
+// ---- starting and ending a session -------------------------------------------------------------------------
 async function start() {
+  if (!appState?.setup) { ui.showSetup(appState?.policy, false); return; }
   ui.setBusy(true);
   setState("connecting", "Setting up your microphone…");
   ctx = new AudioContext({ sampleRate: RATE });
@@ -52,107 +122,75 @@ async function start() {
     onActive: () => state === "listening" && setState("speaking"),
     onIdle: () => state === "speaking" && setState("listening"),
   });
-  mic = new Microphone(ctx, (b64) => live() && gateway.audio(b64));
+  mic = new Microphone(ctx, (b64) => live() && gateway?.audio(b64));
   await mic.start();
 
   setState("connecting", "Connecting to the assistant…");
-  gateway = new Gateway(token, {
-    status: (m) => {
-      if (m.state === "ready") { ui.setSession(true); setState("listening", "Go ahead, I'm listening."); }
-      else if (m.state === "connecting") setState("connecting");
-    },
-    audio: (m) => speaker.play(m.data),
-    transcript,
-    sandbox: (m) => ui.setSandbox(m.available),
-    windows_ui: (m) => ui.setWindowsUi(m.available),
-    permissions: (m) => {
-      ui.setGrantedTools(m.granted);
-      ui.showPermissionBanner(m.expires_in);
-      if (m.reason === "expired") ui.note("Pre-approval expired. Jarvis will ask again.", "error");
-    },
-    approval_request: (m) => ui.showApproval(m, APPROVAL_TIMEOUT_S, {
-      onAnswer: (ok) => gateway.approve(m.id, ok),
-      onAllowSession: (tool) => { ui.grantTool(tool); gateway.grant(ui.grantedTools()); },
-    }),
-    approval_expired: (m) => { ui.removeApproval(m.id); ui.note("An approval request timed out and was denied.", "error"); },
-    tool_call: (m) => {
-      const desc = describe(m.tool, m.args);
-      inFlight.push({ tool: m.tool, desc });
-      setState("working", desc);
-    },
-    tool_result: (m) => {
-      const desc = takeDescription(m.tool);
-      if (m.ok) ui.note(m.summary || `${desc}: done`, "done");
-      else if (/denied/i.test(m.error)) ui.note(`${desc}: you denied this`, "warn");
-      else ui.note(`${m.summary || `${desc}: ${(m.error || "didn't work").replace(/[.\s]+$/, "")}`}. Jarvis may try another way.`, "warn");
-      setState("listening", "Go ahead, I'm listening.");
-    },
-    error: (m) => ui.note(m.message, "error"),
-    close: () => {
-      if (state === "stopped") return;
-      ui.clearApprovals();
-      ui.showPermissionBanner(0);
-      ui.setGrantedTools([]); // grants end with the session
-      mic?.stop();
-      ctx?.close();
-      mic = speaker = null;
-      inFlight.length = 0;
-      ui.setSession(false);
-      setState("idle");
-      current.user = current.assistant = null;
-    },
-  });
-  gateway.onOpen(() => {
-    gateway.start(ui.mode());
-    const granted = ui.grantedTools();
-    if (granted.length) gateway.grant(granted);
-  });
+  await ensureGateway();
+  gateway.start();
 }
 
 ui.onStart(() => start().catch((e) => {
   ui.note(friendlyMicError(e), "error");
+  log("start-failed", "", e?.name ?? e?.message);
+  mic?.stop(); ctx?.close(); mic = speaker = null;
   ui.setBusy(false);
   setState("idle");
 }));
 ui.onEnd(() => gateway?.stop());
-ui.onGrantChange((tools) => gateway?.grant(tools)); // ticking or unticking applies immediately in a session
 ui.onClear(() => ui.clearLog());
-ui.onSelectAll(() => { ui.selectAllGrants(); gateway?.grant(ui.grantedTools()); });
-ui.onRevoke(() => { ui.setGrantedTools([]); gateway?.grant([]); });
 
-ui.initAgreement({
-  onSign: (name) => {
-    ui.selectAllGrants();
-    const granted = ui.grantedTools();
-    if (gateway) {
-      gateway.setMode(3);
-      gateway.grant(granted);
-    }
-    ui.note(`⚡ Autonomous Agreement signed by ${name}. All actions auto-approved for this session.`, "done");
-  },
-  onRevoke: () => {
-    if (gateway) {
-      gateway.setMode(2);
-    }
-    ui.note("Autonomous Agreement revoked. Reverted to standard approval mode.", "warn");
-  },
+// ---- one-time setup (the only place permissions are decided) -----------------------------------------------
+ui.onSetupSave(async (policy) => {
+  await ensureGateway();
+  log("setup", "saved", JSON.stringify(policy));
+  gateway.setup(policy);
+  rerunOpen = false;
+  ui.hideSetup();
+  ui.note("Setup saved. Jarvis will not ask again; anything you left off is skipped and logged.", "done");
+});
+ui.onSetupCancel(() => { log("setup", "cancelled"); rerunOpen = false; ui.hideSetup(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && ui.isSetupOpen() && rerunOpen) document.getElementById("setup-cancel").click();
+});
+ui.onRerunSetup(() => {
+  if (sessionOpen()) gateway?.stop(); // a session must end before the policy can change
+  rerunOpen = true;
+  log("setup", "rerun-opened");
+  ui.showSetup(appState?.policy, true);
 });
 
-document.querySelectorAll('input[name="mode"]').forEach((r) => {
-  r.addEventListener("change", () => {
-    const m = Number(r.value);
-    ui.updateModeVisuals(m);
-    gateway?.setMode(m);
-  });
+// ---- models ----------------------------------------------------------------------------------------------
+ui.onModelChange(async () => {
+  await ensureGateway();
+  gateway.setModels(ui.modelChoice());
 });
+ui.onRefreshModels(async () => { await ensureGateway(); gateway.refreshModels(); });
 
+// ---- kill switch -----------------------------------------------------------------------------------------
 ui.onKill(async () => {
+  killed = true;
   state = "stopped"; // checked by the close handler so the stopped screen is not overwritten
   hud.setState("stopped");
+  log("kill", "pressed");
   await kill(token);
   mic?.stop();
-  ui.clearApprovals();
   ui.lockAfterKill();
   ui.note("Kill switch pressed. Jarvis and everything it was running have been stopped.");
 });
 
+// ---- every click is logged by the gateway and the AI service ---------------------------------------------
+document.addEventListener("click", (e) => {
+  const t = e.target.closest?.("button, a, input, select, label, summary");
+  if (!t) return;
+  const text = (t.id ? "" : t.textContent ?? "").trim().replace(/\s+/g, " ");
+  log("click", t.id || t.name || t.tagName.toLowerCase(), text);
+}, true);
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  log("change", t.id || t.name, t.type === "checkbox" ? String(t.checked) : t.value);
+}, true);
+
+connect().then(() => log("page", "loaded")).catch((e) => {
+  ui.note(`Could not reach the Jarvis gateway: ${e.message}`, "error");
+});
