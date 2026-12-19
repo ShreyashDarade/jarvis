@@ -1,7 +1,7 @@
 """Host shell execution tool. Gated by the one-time setup policy and the hard denies in policy/safety.py."""
 from __future__ import annotations
 
-import subprocess
+import asyncio
 from typing import Any
 
 from ..domain.ports import Risk
@@ -25,27 +25,35 @@ class RunShellCommand:
     }
     risk = Risk.CHANGE
 
-    def run(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def run(self, args: dict[str, Any]) -> dict[str, Any]:
         cmd = str(args.get("command", "")).strip()
         if not cmd:
             return {"ok": False, "error": "command must not be empty"}
         try:
-            res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            stdout = res.stdout[:MAX_OUTPUT]
-            stderr = res.stderr[:MAX_OUTPUT]
-            return {
-                "ok": True,
-                "exit_code": res.returncode,
-                "stdout": stdout,
-                "stderr": stderr,
-                "summary": f"Ran `{cmd[:50]}` (exit {res.returncode})",
-            }
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "command timed out after 60 seconds"}
+            proc = await asyncio.create_subprocess_exec(
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         except Exception as e:
             return {"ok": False, "error": f"command failed: {e}"}
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            await _kill_tree(proc)
+            return {"ok": False, "error": "command timed out after 60 seconds"}
+        except asyncio.CancelledError:      # the owner said stop: end the command too, not just the wait for it
+            await _kill_tree(proc)
+            raise
+        stdout = out.decode("utf-8", "replace")[:MAX_OUTPUT]
+        stderr = err.decode("utf-8", "replace")[:MAX_OUTPUT]
+        return {"ok": True, "exit_code": proc.returncode, "stdout": stdout, "stderr": stderr,
+                "summary": f"Ran `{cmd[:50]}` (exit {proc.returncode})"}
+
+
+async def _kill_tree(proc: "asyncio.subprocess.Process") -> None:
+    """Ends the command and everything it started."""
+    if proc.returncode is not None:
+        return
+    killer = await asyncio.create_subprocess_exec("taskkill", "/PID", str(proc.pid), "/T", "/F",
+                                                  stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    await killer.wait()
+    await proc.wait()

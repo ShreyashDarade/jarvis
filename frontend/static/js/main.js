@@ -1,10 +1,11 @@
 import { Microphone, RATE, Speaker } from "./audio.js";
 import { Hud } from "./hud.js";
+import { initMemory } from "./memory.js";
 import { Gateway, kill } from "./socket.js";
 import { ui } from "./ui.js";
 
 const token = window.JARVIS_TOKEN;
-let gateway, ctx, mic, speaker, state = "idle", appState = null, killed = false, retry = 0;
+let gateway, ctx, mic, speaker, state = "idle", appState = null, killed = false, retry = 0, taskRunning = false;
 const current = { user: null, assistant: null };
 
 const hud = new Hud(document.getElementById("hud"), () => Math.max(mic?.level() ?? 0, speaker?.level() ?? 0));
@@ -15,6 +16,8 @@ function setState(next, detail) {
   ui.setState(next, detail);
   hud.setState(next);
 }
+const toast = (text, kind = "") => ui.note(text, kind);
+const memory = initMemory({ gateway: () => gateway, toast, onRun: () => {} });
 const live = () => ["listening", "speaking", "working"].includes(state);
 const sessionOpen = () => state !== "idle" && state !== "stopped";
 const log = (event, target, detail) => gateway?.uiLog(event, target, detail);
@@ -63,6 +66,11 @@ const handlers = {
     ui.showModels(m);
     ui.setSandbox(m.sandbox?.available);
     ui.setWindowsUi(m.windows_ui);
+    ui.showOptions(m.options);
+    ui.showWork(m.work);
+    ui.showResume(m.memory?.interrupted, m.work?.running);
+    ui.setRequestEnabled(m.setup && !killed);
+    memory.state(m);
     if (!m.setup) { log("setup", "shown", "first run"); ui.showSetup(m.policy, false); }
     else if (!rerunOpen) ui.hideSetup();
   },
@@ -85,7 +93,38 @@ const handlers = {
     if (m.ok) ui.note(m.summary || `${desc}: done`, "done");
     else if (m.skipped) ui.note(`${desc}: ${(m.error || "skipped").replace(/\s*Do not retry.*$/i, "")}`, "warn skipped");
     else ui.note(`${m.summary || `${desc}: ${(m.error || "didn't work").replace(/[.\s]+$/, "")}`}. Jarvis may try another way.`, "warn");
-    setState("listening", "Go ahead, I'm listening.");
+    if (taskRunning) setState("working", "Working on your request…");
+    else if (sessionOpen()) setState("listening", "Go ahead, I'm listening.");
+  },
+  // ---- typed requests, the queue, history ----
+  task_start: (m) => {
+    taskRunning = true;
+    ui.addMessage("user").append(document.createTextNode(m.text));
+    setState("working", "Working on your request…");
+    ui.showWork({ running: { id: m.run }, queue: appState?.work?.queue ?? [] });
+  },
+  task_end: (m) => {
+    taskRunning = false;
+    if (m.status === "done") ui.addMessage("assistant").append(document.createTextNode(m.summary || "Done."));
+    else ui.note(`${m.status === "stopped" ? "Stopped" : "Didn't finish"}: ${m.summary}`, "warn");
+    setState(sessionOpen() ? "listening" : "idle", sessionOpen() ? "Go ahead, I'm listening." : "");
+    ui.showWork({ running: null, queue: appState?.work?.queue ?? [] });
+    memory.refreshHistory();
+  },
+  queue: (m) => { if (appState) appState.work = { ...appState.work, queue: m.queue }; ui.showWork(appState?.work ?? { queue: m.queue }); },
+  notice: (m) => ui.note(m.message, m.tone === "done" ? "done" : m.tone === "warn" ? "warn" : ""),
+  history: (m) => memory.history(m),
+  result: (m) => {
+    if (m.op === "submit" || m.op === "routine_run") {
+      if (!m.ok) ui.note(m.error ?? "Could not start that.", m.busy ? "warn" : "error");
+      else if (m.stopped !== undefined) ui.note(m.stopped ? "Stopped." : "Nothing was running.", m.stopped ? "done" : "");
+      else if (m.queued) ui.note(`Queued: it runs after the current work (${m.queued} waiting).`, "done");
+    } else if (m.op === "stop_task") ui.note(m.stopped ? "Stopped. The queue was cleared." : "Nothing was running.", m.stopped ? "done" : "");
+    else if (m.op === "routine_save") ui.note(m.ok ? `Routine “${m.name}” saved (${m.steps} steps). Say or type its name to run it.` : m.error, m.ok ? "done" : "error");
+    else if (m.op === "routine_delete" && !m.ok) ui.note(m.error, "error");
+    else if (m.op === "resume" && !m.ok) ui.note(m.error, "error");
+    else if (m.op === "memory_reset") memory.resetResult(m);
+    else if (m.op === "tool_delete" && m.ok) ui.note("Tool deleted. It stays available in a session that is already open.", "done");
   },
   error: (m) => { ui.note(m.message, "error"); log("error-shown", "", m.message); ui.setBusy(false); if (state === "connecting") { endSession(); } },
   close: () => {
@@ -139,6 +178,13 @@ ui.onStart(() => start().catch((e) => {
 }));
 ui.onEnd(() => gateway?.stop());
 ui.onClear(() => ui.clearLog());
+
+// ---- typed requests, queue, stop, resume, settings toggles -------------------------------------------------
+ui.onRequest(async (text, queue) => { await ensureGateway(); log("request", queue ? "queued" : "sent", `${text.length} chars`); gateway.submit(text, queue); });
+ui.onStop(async () => { await ensureGateway(); log("stop", "button"); gateway.stopTask(); });
+ui.onQueueClear(() => gateway?.queueClear());
+ui.onResume(() => gateway?.resume(), () => gateway?.resumeDismiss());
+ui.onOptionChange((key, value) => gateway?.setOptions({ [key]: value }));
 
 // ---- one-time setup (the only place permissions are decided) -----------------------------------------------
 ui.onSetupSave(async (policy) => {

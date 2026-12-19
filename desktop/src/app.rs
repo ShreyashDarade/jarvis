@@ -65,9 +65,50 @@ pub struct App {
     pub last_external: AtomicIsize,
     /// Providers whose current key passed (or failed) a real call check.
     pub probed: Mutex<std::collections::HashSet<String>>,
+    /// When Jarvis last talked to the acting model's provider (ms since the epoch).
+    pub net_at: std::sync::atomic::AtomicU64,
+    /// Tasks waiting for the running one to finish ("then ...", or queued from the window).
+    pub queue: Mutex<std::collections::VecDeque<String>>,
+    /// A live-session connection opened ahead of the next task (socket, when, model).
+    pub live_spare: Mutex<Option<(crate::agent::runner::LiveWs, std::time::Instant, String)>>,
+    /// The persistent OpenAI connection for the acting model.
+    pub ws_pool: Arc<crate::providers::ws::Pool>,
+    live_opening: std::sync::atomic::AtomicBool,
+}
+
+/// Speech to text for any audio Jarvis hears (the microphone upload, the computer's sound):
+/// the chosen speech model, or the recogniser built into Windows when there is none or
+/// local-only is on. Returns the words and how they were heard.
+pub async fn transcribe_any(app: &Arc<App>, wav: Vec<u8>) -> Result<(String, String), String> {
+    let (choice, local_only) = { let s = app.settings.read(); (s.stt.clone(), s.local_only) };
+    if !local_only {
+        if let Some(r) = app.resolve(&choice) {
+            if let Some(key) = r.key.clone() {
+                let secs = (wav.len() as f64 - 44.0) / 32000.0;
+                let text = providers::voice::transcribe(&app.http, r.spec, &key, &r.model.id, wav, |_| {}).await.map_err(|e| e.to_string())?;
+                let mut c = app.cost.lock();
+                c.audio_s += secs;
+                if let Some(p) = providers::stt_price_per_min(&r.model.id) {
+                    c.session_usd += p * secs / 60.0;
+                }
+                return Ok((text, r.model.id.clone()));
+            }
+        }
+    }
+    local_stt(wav).await
+}
+
+/// The Windows speech recogniser, on this PC (no network).
+pub async fn local_stt(wav: Vec<u8>) -> Result<(String, String), String> {
+    tokio::task::spawn_blocking(move || crate::win::speech::to_16k_mono(&wav).and_then(|w| crate::win::speech::recognize_wav(&w)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|t| (t, "Windows speech recognition on this PC".to_string()))
+        .map_err(|e| e.to_string())
 }
 
 /// A resolved model: its provider spec, its catalog entry and the key to call it with.
+#[derive(Clone)]
 pub struct Resolved {
     pub spec: &'static Spec,
     pub model: ModelInfo,
@@ -98,7 +139,64 @@ impl App {
             cost: Mutex::new(Cost::default()),
             last_external: AtomicIsize::new(0),
             probed: Mutex::new(Default::default()),
+            net_at: std::sync::atomic::AtomicU64::new(0),
+            queue: Mutex::new(Default::default()),
+            live_spare: Mutex::new(None),
+            ws_pool: Arc::new(Default::default()),
+            live_opening: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Opens the connection to the acting model's provider ahead of a task (the owner clicked the
+    /// text box or the microphone), so the task's first call skips TCP and TLS set-up. Skipped when
+    /// the pooled connection is still fresh.
+    /// With the live session on, keeps one realtime connection open for the next task.
+    pub fn prepare_live(self: &Arc<Self>) {
+        if !self.settings.read().live_session || self.live_spare.lock().as_ref().is_some_and(|s| s.1.elapsed().as_secs() < 20 * 60) {
+            return;
+        }
+        let Some(m) = self.realtime_model() else { return };
+        if self.live_opening.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let t = std::time::Instant::now();
+            match crate::agent::runner::open_live(m.key.as_deref().unwrap_or(""), &m.model.id).await {
+                Ok(ws) => {
+                    crate::util::debug("live", format!("connection ready for the next task in {} ms", t.elapsed().as_millis()));
+                    *me.live_spare.lock() = Some((ws, std::time::Instant::now(), m.model.id.clone()));
+                }
+                Err(e) => crate::util::warn("live", format!("could not open a connection ahead of time: {e}")),
+            }
+            me.live_opening.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn warm(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        self.prepare_live();
+        let now = now_ms();
+        if now.saturating_sub(self.net_at.load(Ordering::Relaxed)) < 45_000 {
+            return;
+        }
+        let Some(a) = self.resolve(&self.settings.read().actor) else { return };
+        if a.spec.local {
+            return;
+        }
+        if a.spec.id == "openai" && self.settings.read().ws_mode {
+            if let Some(k) = a.key.clone() {
+                self.ws_pool.refill(k);
+            }
+            return;
+        }
+        self.net_at.store(now, Ordering::Relaxed);
+        let (http, url) = (self.http.clone(), providers::base_url(a.spec));
+        tokio::spawn(async move {
+            let t = std::time::Instant::now();
+            let r = http.head(&url).timeout(std::time::Duration::from_secs(5)).send().await;
+            crate::util::debug("warm", format!("{url}: {} in {} ms", r.map(|r| r.status().as_u16().to_string()).unwrap_or_else(|e| e.to_string()), t.elapsed().as_millis()));
+        });
     }
 
     pub fn ui(&self, c: UiCmd) {
@@ -147,6 +245,12 @@ impl App {
                     hooks::HookEvent::Summon => {
                         crate::util::debug("hooks", "Ctrl+Shift+Space: toggle window");
                         me.ui(UiCmd::Toggle)
+                    }
+                    hooks::HookEvent::StopKey => {
+                        crate::util::info("hooks", "Ctrl+Alt+X: stop the task");
+                        let stopped = me.stop_task("Ctrl+Alt+X");
+                        me.overlay.send(crate::win::overlay::Ov::Clear);
+                        me.bus.emit("notice", json!({ "text": if stopped { "Ctrl+Alt+X: stopped. Jarvis stays open." } else { "Nothing is running." } }));
                     }
                     hooks::HookEvent::EscTwice => {
                         crate::util::info("hooks", "Escape pressed twice");
@@ -240,7 +344,7 @@ impl App {
     pub async fn check_roles(self: &Arc<Self>) {
         for _ in 0..providers::SPECS.len() {
             let s = self.settings.read().clone();
-            let mut pending: Vec<Resolved> = [&s.actor, &s.fallback]
+            let mut pending: Vec<Resolved> = [&s.actor, &s.fallback, &s.router]
                 .into_iter()
                 .filter_map(|c| self.resolve(c))
                 .filter(|r| !r.spec.local && !self.probed.lock().contains(r.spec.id))
@@ -309,6 +413,11 @@ impl App {
             changed |= d != s.stt;
             s.stt = d;
         }
+        if !self.exists(&s.router, |m| m.actor_ok()) {
+            let d = providers::default_router(&refs).and_then(choice);
+            changed |= d != s.router;
+            s.router = d;
+        }
         if !self.exists(&s.tts, |m| m.tts) {
             let d = providers::default_tts(&refs).and_then(choice);
             changed |= d != s.tts;
@@ -317,13 +426,31 @@ impl App {
         if changed {
             s.save();
             let f = |c: &Option<RoleChoice>| c.as_ref().map(|c| format!("{}/{}", c.provider, c.model)).unwrap_or_else(|| "none".into());
-            crate::util::info("roles", format!("actor {} · fallback {} · voice in {} · voice out {}", f(&s.actor), f(&s.fallback), f(&s.stt), f(&s.tts)));
+            crate::util::info("roles", format!("actor {} · fallback {} · checker {} · voice in {} · voice out {}", f(&s.actor), f(&s.fallback), f(&s.router), f(&s.stt), f(&s.tts)));
         }
+    }
+
+    /// The newest realtime model the OpenAI key unlocks (for the live session mode).
+    pub fn realtime_model(&self) -> Option<Resolved> {
+        let spec = providers::spec("openai")?;
+        if self.settings.read().local_only {
+            return None;
+        }
+        let key = self.keys.read().get("openai")?;
+        let cat = self.catalog.read();
+        let p = cat.get("openai").filter(|p| p.ok && p.blocked.is_none())?;
+        // The newest undated release: "gpt-realtime-2.1" over "gpt-realtime-2" and "gpt-realtime".
+        let m = p.models.iter().filter(|m| m.realtime && !m.id.contains("-20")).max_by(|a, b| a.id.cmp(&b.id))?.clone();
+        Some(Resolved { spec, model: m, key: Some(key) })
     }
 
     pub fn resolve(&self, c: &Option<RoleChoice>) -> Option<Resolved> {
         let c = c.as_ref()?;
         let spec = providers::spec(&c.provider)?;
+        // Local only: nothing leaves this PC, so cloud providers fill no role.
+        if !spec.local && self.settings.read().local_only {
+            return None;
+        }
         let model = self.catalog.read().get(&c.provider)?.models.iter().find(|m| m.id == c.model)?.clone();
         Some(Resolved { spec, model, key: self.keys.read().get(&c.provider) })
     }
@@ -411,14 +538,24 @@ impl App {
                 "mode": s.mode, "policy": s.policy, "speed": s.speed,
                 "max_turns": s.max_turns, "max_seconds": s.max_seconds, "show_jarvis_to_model": s.show_jarvis_to_model,
                 "cost_warn_usd": s.cost_warn_usd, "cost_cap_usd": s.cost_cap_usd, "custom_instructions": s.custom_instructions,
-                "speak_replies": s.speak_replies, "image_edge": s.image_edge,
+                "speak_replies": s.speak_replies, "image_edge": s.image_edge, "fast_mode": s.fast_mode, "workspace": s.workspace, "all_displays": s.all_displays, "ws_mode": s.ws_mode, "quick_endpoint": s.quick_endpoint, "live_session": s.live_session, "realtime_model": self.realtime_model().map(|m| m.model.id), "local_only": s.local_only, "update_url": s.update_url, "verify_done": s.verify_done, "risk_check": s.risk_check,
             },
             "notes": s.notes,
-            "roles": { "actor": s.actor, "fallback": s.fallback, "stt": s.stt, "tts": s.tts },
-            "role_labels": { "actor": label(&s.actor), "fallback": label(&s.fallback), "stt": label(&s.stt), "tts": label(&s.tts) },
+            "roles": { "actor": s.actor, "fallback": s.fallback, "router": s.router, "stt": s.stt, "tts": s.tts },
+            "role_labels": { "actor": label(&s.actor), "fallback": label(&s.fallback), "router": label(&s.router), "stt": label(&s.stt), "tts": label(&s.tts) },
             "hooks_ok": hooks::HOOKS_OK.load(Ordering::Relaxed),
             "live_voice": s.stt.as_ref().is_some_and(|c| crate::providers::live_stt::supports(&c.provider, &c.model)),
             "running": running,
+            "queue": self.queue.lock().iter().cloned().collect::<Vec<_>>(),
+            "interrupted": if running.is_none() { crate::agent::memory::interrupted() } else { None },
+            "history_count": crate::agent::memory::history_count(),
+            "routines": crate::agent::memory::routines(),
+            "tools": crate::agent::tools::list().iter().map(|t| json!({ "name": t.name, "lang": t.lang, "description": t.description })).collect::<Vec<_>>(),
+            "app_notes": s.app_notes,
+            "installed": crate::install::installed(),
+            "startup": crate::win::tray::startup_enabled(),
+            "local_stt": crate::win::speech::recognizer_available(),
+            "windows_voices": crate::win::speech::voices(),
             "cost": *self.cost.lock(),
             "apps": self.apps.read().len(),
             "data_dir": crate::util::data_dir().display().to_string(),
@@ -474,9 +611,22 @@ impl App {
         if self.settings.read().setup.is_none() {
             return Err("finish the one-time setup first".into());
         }
+        // "stop", "cancel", "never mind": typed or spoken, they stop the task instead of steering it.
+        if crate::agent::instant::is_stop(&text) {
+            let stopped = self.stop_task("stopped by the owner's words");
+            self.bus.emit("notice", json!({ "text": if stopped { "Stopped." } else { "Nothing is running." } }));
+            return Ok(json!({ "stopped": stopped }));
+        }
         {
             let cur = self.current.lock();
             if let Some(c) = cur.as_ref() {
+                // "then ...", "after that ...", "next ...": a new task once this one ends.
+                if let Some(next) = queued_words(&text) {
+                    self.queue.lock().push_back(next.clone());
+                    crate::util::info("task", format!("queued after {}: {} characters ({} waiting)", c.id, next.chars().count(), self.queue.lock().len()));
+                    self.bus.emit("queue", json!({ "queue": self.queue.lock().iter().cloned().collect::<Vec<_>>() }));
+                    return Ok(json!({ "queued": self.queue.lock().len() }));
+                }
                 crate::util::info("task", format!("steering {} with {} characters", c.id, text.chars().count()));
                 c.shared.steer(text.clone());
                 self.bus.emit("steer", json!({ "run": c.id, "text": text }));
@@ -492,9 +642,37 @@ impl App {
         tokio::spawn(async move {
             runner::run(me.clone(), task, shared).await;
             *me.current.lock() = None;
+            let next = me.queue.lock().pop_front();
             me.bus.emit("state", me.state_json());
+            if let Some(t) = next {
+                crate::util::info("task", "starting the next queued task");
+                me.bus.emit("queue", json!({ "queue": me.queue.lock().iter().cloned().collect::<Vec<_>>() }));
+                if let Err(e) = me.start_task(t, None, None) {
+                    me.bus.emit("notice", json!({ "text": e }));
+                }
+            }
         });
         Ok(json!({ "run": id }))
+    }
+
+    /// Adds a task to the queue (it starts at once when nothing is running).
+    pub fn enqueue(self: &Arc<Self>, text: String) -> Result<Value, String> {
+        if self.current.lock().is_none() {
+            return self.start_task(text, None, None);
+        }
+        self.queue.lock().push_back(text.trim().to_string());
+        self.bus.emit("queue", json!({ "queue": self.queue.lock().iter().cloned().collect::<Vec<_>>() }));
+        Ok(json!({ "queued": self.queue.lock().len() }))
+    }
+
+    /// Picks up the task that was running when Jarvis last closed.
+    pub fn resume(self: &Arc<Self>) -> Result<Value, String> {
+        let v = crate::agent::memory::interrupted().ok_or("nothing to resume")?;
+        crate::agent::memory::clear_checkpoint();
+        let text = v["text"].as_str().unwrap_or("").to_string();
+        let steps: Vec<String> = v["steps"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
+        let note = if steps.is_empty() { String::new() } else { format!(" (Jarvis closed part-way; steps already done: {}. Look at the screen, skip what is done, and finish.)", steps.join("; ")) };
+        self.start_task(format!("{text}{note}"), None, v["target"].as_str().map(String::from))
     }
 
     pub fn stop_task(&self, reason: &str) -> bool {
@@ -506,16 +684,32 @@ impl App {
         false
     }
 
-    pub fn add_usage(&self, m: &ModelInfo, input: u64, cached: u64, output: u64) -> f64 {
-        let usd = m.price.map(|(i, o)| (input as f64 * i + cached as f64 * i * 0.1 + output as f64 * o) / 1e6).unwrap_or(0.0);
+    /// `fast`: billed at OpenAI's Fast mode rate, which its pricing page lists at twice Standard.
+    pub fn add_usage(&self, m: &ModelInfo, input: u64, cached: u64, output: u64, fast: bool) -> f64 {
+        let mult = if fast { 2.0 } else { 1.0 };
+        let usd = mult * m.price.map(|(i, o)| (input as f64 * i + cached as f64 * i * 0.1 + output as f64 * o) / 1e6).unwrap_or(0.0);
         let mut c = self.cost.lock();
         c.calls += 1;
         c.input += input;
         c.cached += cached;
         c.output += output;
         c.session_usd += usd;
-        crate::util::info("cost", format!("{}: {input} in, {cached} cached, {output} out = ${usd:.5}; session ${:.4}", m.id, c.session_usd));
+        crate::util::info("cost", format!("{}{}: {input} in, {cached} cached, {output} out = ${usd:.5}; session ${:.4}", m.id, if fast { " (Fast mode)" } else { "" }, c.session_usd));
         self.bus.emit("cost", json!({ "cost": *c, "last": { "model": m.id, "input": input, "cached": cached, "output": output, "usd": usd } }));
         usd
     }
+}
+
+/// "then open Excel", "after that ...", "next, ...", "and then ...": words meant for after the
+/// running task, not a change to it. Returns the task without the lead-in.
+pub fn queued_words(text: &str) -> Option<String> {
+    let t = text.trim();
+    let low = t.to_lowercase();
+    for p in ["and then ", "after that, ", "after that ", "afterwards ", "then ", "next, ", "next ", "queue "] {
+        if low.starts_with(p) {
+            let rest = t[p.len()..].trim().to_string();
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    None
 }

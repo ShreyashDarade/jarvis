@@ -73,6 +73,13 @@ pub struct Settings {
     pub fallback: Option<RoleChoice>,
     pub stt: Option<RoleChoice>,
     pub tts: Option<RoleChoice>,
+    /// A small cheap model that double-checks "done" and rates risky steps.
+    pub router: Option<RoleChoice>,
+    /// After a multi-step task says done, the checker looks at the screen to confirm it.
+    pub verify_done: bool,
+    /// Before a step that sends, deletes, pays or runs a command, the checker rates its risk;
+    /// a step it rates as clearly beyond the owner's request is skipped.
+    pub risk_check: bool,
     pub speak_replies: bool,
     pub max_turns: u32,
     pub max_seconds: u32,
@@ -81,7 +88,28 @@ pub struct Settings {
     pub cost_cap_usd: f64,
     pub custom_instructions: String,
     pub notes: Vec<String>,
+    /// Notes kept per program ("excel.exe"), shown only while working in that program.
+    pub app_notes: BTreeMap<String, Vec<String>>,
     pub image_edge: u32,
+    /// OpenAI Fast mode for the acting model: a faster first reply at twice the token price.
+    pub fast_mode: bool,
+    /// Where to check for a newer Jarvis: a GitHub releases API address or a JSON manifest
+    /// ({"version", "url", "sha256"}). Empty: the project's GitHub releases.
+    pub update_url: String,
+    /// OpenAI calls go over one persistent WebSocket (about half the time to the first word).
+    pub ws_mode: bool,
+    /// Live voice ends an utterance after 300 ms of silence instead of 450 ms (measured: final
+    /// words 0.24 s after you stop instead of 0.41 s; a long pause may split a sentence).
+    pub quick_endpoint: bool,
+    /// Live session (beta): one realtime connection per task; the screen streams in as it
+    /// changes and actions stream out, instead of one request per step.
+    pub live_session: bool,
+    /// Every display in one picture instead of the working one.
+    pub all_displays: bool,
+    /// Use only models and voices that run on this PC: no screenshots, audio or text leave it.
+    pub local_only: bool,
+    /// When set, file commands change files only inside this folder (reading stays possible anywhere).
+    pub workspace: String,
 }
 
 impl Default for Settings {
@@ -95,6 +123,9 @@ impl Default for Settings {
             fallback: None,
             stt: None,
             tts: None,
+            router: None,
+            verify_done: true,
+            risk_check: true,
             speak_replies: true,
             max_turns: 12,
             max_seconds: 240,
@@ -103,7 +134,16 @@ impl Default for Settings {
             cost_cap_usd: 2.00,
             custom_instructions: String::new(),
             notes: Vec::new(),
+            app_notes: BTreeMap::new(),
             image_edge: 1280,
+            fast_mode: true,
+            workspace: String::new(),
+            all_displays: false,
+            live_session: false,
+            ws_mode: true,
+            quick_endpoint: false,
+            update_url: String::new(),
+            local_only: false,
         }
     }
 }
@@ -112,6 +152,11 @@ pub const MAX_NOTES: usize = 30;
 pub const MAX_NOTE_CHARS: usize = 240;
 
 impl Settings {
+    /// The workspace folder, when one is set.
+    pub fn workspace_path(&self) -> Option<std::path::PathBuf> {
+        let w = self.workspace.trim();
+        (!w.is_empty()).then(|| crate::win::control::resolve(w))
+    }
     pub fn load() -> Self {
         let path = data_dir().join("settings.json");
         match std::fs::read_to_string(&path) {

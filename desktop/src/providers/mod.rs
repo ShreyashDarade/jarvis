@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod voice;
 pub mod live_stt;
+pub mod ws;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,8 @@ pub struct ModelInfo {
     pub thinking_off: bool,
     pub coords_1000: bool,
     pub deprecated: bool,
+    /// Takes a persistent realtime session (screen frames and audio in, actions out).
+    pub realtime: bool,
 }
 
 impl ModelInfo {
@@ -108,6 +111,7 @@ impl ModelInfo {
             thinking_off: false,
             coords_1000: false,
             deprecated: false,
+            realtime: false,
         }
     }
     pub fn actor_ok(&self) -> bool {
@@ -123,6 +127,9 @@ const PRICES: &[(&str, f64, f64)] = &[
     ("claude-opus-4-5", 5.0, 25.0), ("claude-haiku-4-5", 1.0, 5.0),
     ("gpt-6.3-astra", 8.0, 40.0), ("gpt-6.2-astra", 8.0, 40.0), ("gpt-6-astra", 10.0, 50.0),
     ("gpt-6.2-sol", 2.0, 10.0), ("gpt-6.1-sol", 2.0, 10.0), ("gpt-6-sol", 2.0, 10.0),
+    // Realtime (live session), text rates from OpenAI's pricing page; screen images bill at $5/1M in.
+    ("gpt-realtime", 4.0, 16.0), ("gpt-realtime-2", 4.0, 24.0), ("gpt-realtime-2.1", 4.0, 24.0),
+    ("gpt-5.4-nano", 0.2, 1.25),
     ("gpt-6.1-terra", 1.0, 5.0), ("gpt-6-luna", 0.10, 0.50), ("gpt-5.6-sol", 5.0, 30.0),
     ("gpt-5.6-terra", 2.0, 12.0), ("gpt-5.5", 5.0, 30.0), ("gpt-5.4-mini", 0.75, 4.50), ("gpt-4.1-mini", 0.40, 1.60), ("gpt-4.1-nano", 0.10, 0.40),
     ("gpt-4.1", 2.0, 8.0), ("gpt-4o-mini", 0.15, 0.60), ("gpt-4o", 2.50, 10.0),
@@ -309,6 +316,11 @@ pub async fn discover(http: &reqwest::Client, s: &Spec, key: Option<&str>) -> Re
                             mi.stt = !lid.contains("diarize") && !lid.contains("live");
                             mi.stt_stream = lid.contains("transcribe");
                             mi.vision = Vision::No;
+                        } else if lid.starts_with("gpt-realtime") && !lid.contains("mini") && !lid.contains("translate") && !lid.contains("whisper") {
+                            // Live session model: not a chat model, kept for the live session mode.
+                            mi.chat = false;
+                            mi.realtime = true;
+                            mi.vision = Vision::Yes;
                         } else if lid.contains("tts") {
                             mi.chat = false;
                             mi.tts = true;
@@ -409,6 +421,11 @@ const FALLBACK_PREF: &[&str] = &[
 ];
 const STT_PREF: &[&str] = &["gpt-4o-mini-transcribe", "gpt-transcribe", "gpt-4o-transcribe", "whisper-large-v3-turbo", "whisper-large-v3", "gemini-3.5-flash-lite", "gemini-3.8-flash", "voxtral", "whisper-1"];
 const TTS_PREF: &[&str] = &["gpt-4o-mini-tts", "tts-1", "tts-1-hd"];
+/// The checker: a small, cheap model that sees a screenshot and answers in a word or two
+/// (is the task done, is this step risky). Smallest and fastest first.
+const ROUTER_PREF: &[&str] = &[
+    "gpt-5.4-nano", "gemini-3.5-flash-lite", "claude-haiku-5-5", "gpt-5.4-mini", "gpt-4.1-mini", "gemini-3.8-flash", "gpt-4o-mini", "gpt-6-luna",
+];
 
 /// A listed id is the preferred model itself, or a dated or tagged release of it
 /// ("gpt-4.1-mini-2025-04-14", "llama3:8b", "-latest"); never a specialised variant
@@ -452,6 +469,10 @@ pub fn default_fallback<'a>(all: &[&'a ModelInfo], actor: Option<&str>) -> Optio
 pub fn default_stt<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
     let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.stt).collect();
     pick(&v, STT_PREF, None)
+}
+pub fn default_router<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
+    let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.actor_ok()).collect();
+    pick(&v, ROUTER_PREF, None)
 }
 pub fn default_tts<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
     let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.tts).collect();

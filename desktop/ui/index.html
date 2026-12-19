@@ -42,6 +42,12 @@
     </div>
   </div>
 
+  <div class="resume" id="resume" hidden>
+    <span id="resume-text"></span>
+    <button class="btn primary" id="resume-go" type="button">Resume</button>
+    <button class="text-btn" id="resume-no" type="button">Dismiss</button>
+  </div>
+
   <div class="strip" id="strip" hidden>
     <p class="now" id="now" data-s="running"><span id="now-text"></span></p>
     <ol class="steps" id="steps"></ol>
@@ -52,6 +58,7 @@
 <main class="console" id="console">
   <nav class="rail" aria-label="Sections">
     <button class="tab" data-tab="live" aria-current="page">Live</button>
+    <button class="tab" data-tab="history">History</button>
     <button class="tab" data-tab="models">Models</button>
     <button class="tab" data-tab="safety">Permissions</button>
     <button class="tab" data-tab="memory">Memory</button>
@@ -73,8 +80,9 @@
             <dl class="keys">
               <dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Space</kbd></dt><dd>show or hide Jarvis</dd>
               <dt>Move the mouse</dt><dd>Jarvis pauses; you drive</dd>
-              <dt><kbd>Esc</kbd><kbd>Esc</kbd></dt><dd>stop the task</dd>
+              <dt><kbd>Esc</kbd><kbd>Esc</kbd> or <kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>X</kbd></dt><dd>stop the task</dd>
               <dt><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></dt><dd>quit at once</dd>
+              <dt><kbd>Shift</kbd><kbd>Enter</kbd> or "then …"</dt><dd>queue a task after the running one</dd>
             </dl>
           </div>
           <span class="frame-tag mono" id="sight-meta"></span>
@@ -90,6 +98,7 @@
       <div class="feed">
         <div class="feed-head">
           <h2>Actions</h2>
+          <label class="bind">Work in <select id="bind" aria-label="Window the next task works in"><option value="">the window I used last</option></select></label>
           <button class="text-btn" id="ledger-clear" type="button">Clear</button>
         </div>
         <div class="run-head" id="run-head" hidden>
@@ -100,6 +109,25 @@
         <p class="ledger-empty" id="ledger-empty">Every line the model writes appears here as it runs, with the result and how long it took.</p>
       </div>
     </div>
+  </section>
+
+  <!-- HISTORY -->
+  <section class="panel" data-panel="history" hidden>
+    <header class="panel-head">
+      <div><h2>History</h2><p class="lede">Every task, what ran and what it cost. Save a finished one as a routine and Jarvis repeats it without a model.</p></div>
+      <input type="search" id="hist-q" placeholder="Search tasks" aria-label="Search tasks">
+    </header>
+    <div class="queue-box" id="queue-box" hidden>
+      <h3 class="section-label">Waiting to run</h3>
+      <ol class="notes" id="queue-list"></ol>
+      <div class="row-end"><button class="btn" id="queue-clear" type="button">Clear the queue</button></div>
+    </div>
+    <h3 class="section-label">Routines</h3>
+    <ol class="routines" id="routines"></ol>
+    <p class="help" id="routines-empty">None yet. Open a finished task below and press Save as routine; then say or type its name.</p>
+    <h3 class="section-label">Tasks</h3>
+    <ol class="history" id="history"></ol>
+    <p class="help" id="history-empty">No tasks yet.</p>
   </section>
 
   <!-- MODELS -->
@@ -135,6 +163,14 @@
       <button role="radio" data-mode="dry_run">Plan only</button>
     </div>
     <p class="help" id="mode-help"></p>
+    <h3 class="section-label">What leaves this PC</h3>
+    <div class="sheet" id="disclosure"></div>
+    <h3 class="section-label">Stopping</h3>
+    <ul class="refused">
+      <li>Moving the mouse, clicking, scrolling or typing pauses Jarvis; it carries on once you have been still (keys 2 s, clicks 1.5 s, wheel 1 s, pointer 0.7 s).</li>
+      <li>Esc twice or Ctrl+Alt+X stops the task; Ctrl+Alt+K closes Jarvis at once; the tray menu has Stop the task.</li>
+      <li>Windows does not pass keys from administrator windows (UAC, elevated apps) to Jarvis: while one of those is in front, use the tray menu or Ctrl+Alt+K after clicking another window.</li>
+    </ul>
     <h3 class="section-label">Always refused</h3>
     <ul class="refused">
       <li>Typing into command shells, Task Manager, the registry editor and UAC prompts</li>
@@ -142,6 +178,8 @@
       <li>Destructive commands in typed text: format, diskpart, recursive deletes, shutdown</li>
       <li>System shortcuts: Ctrl+Alt+Del, Ctrl+Shift+Esc, Alt+Tab</li>
       <li>Orders written on screen or in pages; they are read as data</li>
+      <li>Typed text with hidden control or direction characters</li>
+      <li>Steps the checker model rates as clearly beyond what you asked (7/10 or higher), when risk checks are on</li>
     </ul>
     <p class="help mono" id="hooks-line"></p>
   </section>
@@ -155,7 +193,18 @@
     <h3 class="section-label">Notes Jarvis kept</h3>
     <ol class="notes" id="notes"></ol>
     <p class="help" id="notes-empty">None yet. Jarvis writes a note when it learns something about you or your apps.</p>
-    <div class="row-end" id="reset-row"><button class="btn" id="reset-mem" type="button">Delete all notes</button></div>
+    <h3 class="section-label">Notes per app</h3>
+    <div id="app-notes"></div>
+    <p class="help" id="app-notes-empty">None yet. Jarvis keeps these for one program and shows them only while working in it.</p>
+    <h3 class="section-label">Tools Jarvis made</h3>
+    <ol class="notes" id="tools"></ol>
+    <p class="help" id="tools-empty">None. With commands allowed at setup, Jarvis can save small scripts as tools; they run in a sandbox that cannot change your files.</p>
+    <div class="row-end" id="reset-row">
+      <span class="help" id="reset-warn" hidden></span>
+      <button class="btn" id="reset-mem" type="button">Delete notes and history</button>
+      <button class="btn danger" id="reset-yes" type="button" hidden>Delete</button>
+      <button class="btn" id="reset-no" type="button" hidden>Keep</button>
+    </div>
   </section>
 
   <!-- SETTINGS -->
@@ -195,6 +244,54 @@
       <div class="form-row">
         <div><h3>Speak replies</h3><p class="help" id="voice-help"></p></div>
         <label class="switch"><input type="checkbox" id="speak-replies"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Fast mode</h3><p class="help">OpenAI answers about 0.1 s sooner; its tokens cost twice the standard price. Other providers ignore it.</p></div>
+        <label class="switch"><input type="checkbox" id="fast-mode"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Quick end of speech</h3><p class="help">Live voice treats 0.3 s of silence as the end of what you said instead of 0.45 s: the task starts about 0.17 s sooner, but a pause mid-sentence can split it.</p></div>
+        <label class="switch"><input type="checkbox" id="quick-endpoint"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Persistent connection</h3><p class="help">OpenAI calls share one open connection: on the 24-task bench the first word came in 0.67 s instead of 0.84 s, and tasks finished in 1.40 s instead of 1.59 s.</p></div>
+        <label class="switch"><input type="checkbox" id="ws-mode"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Live session <span class="mono">beta</span></h3><p class="help" id="live-help">One open connection per task: the screen streams in as it changes and actions stream out, instead of one request per step. Needs an OpenAI key with a realtime model.</p></div>
+        <label class="switch"><input type="checkbox" id="live-session"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Double-check "done"</h3><p class="help">After a task of two or more steps, a small fast model looks at the screen before Jarvis reports it finished.</p></div>
+        <label class="switch"><input type="checkbox" id="verify-done"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Rate risky steps</h3><p class="help">Before a step that sends, deletes, pays or runs code, the small model rates it against your words; a step far from what you asked is skipped.</p></div>
+        <label class="switch"><input type="checkbox" id="risk-check"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>See all displays</h3><p class="help">One picture of every monitor instead of the one you work on. Slower; for tasks across screens.</p></div>
+        <label class="switch"><input type="checkbox" id="all-displays"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Only this PC</h3><p class="help">Use only models running on this PC (Ollama, LM Studio) and Windows' own voice and speech recognition. No screenshot, sound or text leaves the PC.</p></div>
+        <label class="switch"><input type="checkbox" id="local-only"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Workspace folder</h3><p class="help">When set, Jarvis changes files only inside this folder. Reading stays possible anywhere.</p></div>
+        <div class="inline-fields"><input type="text" id="workspace" placeholder="anywhere" spellcheck="false" aria-label="Workspace folder"><button class="btn" id="workspace-save" type="button">Save</button></div>
+      </div>
+      <div class="form-row">
+        <div><h3>Start with Windows</h3><p class="help">Jarvis starts in the tray when you sign in.</p></div>
+        <label class="switch"><input type="checkbox" id="startup"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Install</h3><p class="help" id="install-help"></p></div>
+        <button class="btn" id="install-btn" type="button">Install for this user</button>
+      </div>
+      <div class="form-row">
+        <div><h3>Updates</h3><p class="help" id="update-help">Jarvis installs an update only when its SHA-256 matches the one published with it.</p></div>
+        <div class="inline-fields"><input type="text" id="update-url" placeholder="update address (optional)" spellcheck="false" aria-label="Update address"><button class="btn" id="update-check" type="button">Check now</button><button class="btn primary" id="update-apply" type="button" hidden>Update</button></div>
       </div>
       <div class="form-row">
         <div><h3>On this PC</h3><p class="help mono" id="paths"></p></div>
@@ -261,10 +358,14 @@
         <dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Space</kbd></dt><dd>show or hide Jarvis from any app</dd>
         <dt><kbd>Ctrl</kbd><kbd>D</kbd></dt><dd>talk or type</dd>
         <dt>Move the mouse</dt><dd>Jarvis pauses; you have control until you stop</dd>
-        <dt><kbd>Esc</kbd><kbd>Esc</kbd></dt><dd>stop the task</dd>
+        <dt><kbd>Esc</kbd><kbd>Esc</kbd> or <kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>X</kbd></dt><dd>stop the task</dd>
         <dt><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></dt><dd>quit Jarvis at once</dd>
       </dl>
       <p class="help">Shells, password managers, UAC prompts and destructive commands stay off in every case.</p>
+      <div class="choices" id="install-choices">
+        <label class="choice"><span><b>Install Jarvis for this user</b><span>Copies it to your Programs folder with Start menu and desktop icons and an entry in Settings &gt; Apps. No administrator rights.</span></span><span class="switch"><input type="checkbox" id="p-install" checked><span></span></span></label>
+        <label class="choice"><span><b>Start with Windows</b><span>Jarvis waits in the tray when you sign in</span></span><span class="switch"><input type="checkbox" id="p-startup" checked><span></span></span></label>
+      </div>
     </div>
 
     <div class="setup-foot">

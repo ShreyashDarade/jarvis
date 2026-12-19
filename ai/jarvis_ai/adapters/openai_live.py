@@ -105,6 +105,8 @@ class OpenAILiveTransport:
 class OpenAIRealtimeTransport:
     """gpt-realtime-*: translates between the Realtime API and the live-session events used by AssistantSession."""
 
+    supports_text_items = True     # a system message can be added to the conversation (used to announce a routine)
+
     def __init__(self, settings: LiveSettings):
         self._settings = settings
         self._ws = None
@@ -138,6 +140,18 @@ class OpenAIRealtimeTransport:
         else:
             await self._raw(event)
 
+    async def cancel_response(self) -> bool:
+        """Stops the reply the model is giving (or about to give). True if there was one."""
+        self._create_pending = False
+        if not self._response_active:
+            return False
+        await self._raw({"type": "response.cancel"})
+        return True
+
+    async def update_tools(self, schemas: list[dict[str, Any]]) -> None:
+        """Gives the model a changed tool list mid-session (for example a tool it just saved)."""
+        await self._raw({"type": "session.update", "session": {"type": "realtime", "tools": schemas}})
+
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         started = False
         async for message in self._ws:
@@ -157,6 +171,7 @@ class OpenAIRealtimeTransport:
                 if ev.get("item_id", "") not in self._transcribed and ev.get("transcript"):
                     yield {"type": "session.input_transcript.delta", "delta": ev["transcript"]}
                 self._transcribed.discard(ev.get("item_id", ""))
+                yield {"type": "session.input_transcript.done", "text": ev.get("transcript", "")}
             elif kind == "input_audio_buffer.speech_started":
                 yield {"type": "session.interrupted"}
             elif kind == "response.created":
@@ -165,6 +180,8 @@ class OpenAIRealtimeTransport:
                 yield {"type": "response.event", "event": {"type": "response.output_item.done", "item": ev["item"]}}
             elif kind == "response.done":
                 self._response_active = False
+                calls = sum(1 for o in (ev.get("response") or {}).get("output", []) if o.get("type") == "function_call")
+                yield {"type": "session.response_done", "calls": calls}
                 if self._create_pending:
                     self._create_pending = False
                     self._response_active = True
@@ -173,6 +190,8 @@ class OpenAIRealtimeTransport:
                 code = (ev.get("error") or {}).get("code", "")
                 if code == "conversation_already_has_active_response":
                     self._create_pending = True      # not fatal: it will be re-sent when the active response ends
+                elif code == "response_cancel_not_active":
+                    self._response_active = False    # the reply had already finished: nothing to cancel
                 else:
                     self._response_active = False
                     yield ev

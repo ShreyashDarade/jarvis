@@ -287,6 +287,110 @@ pub fn round_corners(hv: isize) {
     }
 }
 
+/// Types into a window's focused text box without bringing the window to the front: the focused
+/// control of its thread must be a classic edit box (Edit, RichEdit, Scintilla), which accepts
+/// WM_CHAR. Returns false (nothing typed) for anything else, so the caller falls back to focus
+/// and real keystrokes.
+pub fn bg_type(target: isize, text: &str) -> bool {
+    unsafe {
+        let h = hwnd(target);
+        if h.0.is_null() || !IsWindow(Some(h)).as_bool() {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(h, None);
+        let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(tid, &mut gi).is_err() || gi.hwndFocus.0.is_null() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(gi.hwndFocus, &mut cls);
+        let class = String::from_utf16_lossy(&cls[..n.max(0) as usize]).to_lowercase();
+        if !(class == "edit" || class.starts_with("richedit") || class.contains("scintilla")) {
+            return false;
+        }
+        for c in text.chars() {
+            let c = if c == '\n' { '\r' } else { c };
+            let mut buf = [0u16; 2];
+            for u in c.encode_utf16(&mut buf) {
+                let mut res = 0usize;
+                if SendMessageTimeoutW(gi.hwndFocus, WM_CHAR, WPARAM(*u as usize), LPARAM(1), SMTO_ABORTIFHUNG, 500, Some(&mut res)).0 == 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// When a process started (100 ns ticks since 1601), so a window's owner can be told apart from a
+/// later process that reused its id. 0 when it cannot be read.
+pub fn process_start(pid: u32) -> u64 {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(h);
+        if ok { ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64 } else { 0 }
+    }
+}
+
+/// A window's identity: handle, owning process and that process's start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WinId {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub started: u64,
+}
+
+pub fn win_id(hv: isize) -> Option<WinId> {
+    unsafe {
+        let h = hwnd(hv);
+        if h.0.is_null() || !IsWindow(Some(h)).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        Some(WinId { hwnd: hv, pid, started: process_start(pid) })
+    }
+}
+
+unsafe extern "system" fn enum_all(h: HWND, l: LPARAM) -> BOOL {
+    let list = &mut *(l.0 as *mut Vec<isize>);
+    if IsWindowVisible(h).as_bool() {
+        list.push(hval(h));
+    }
+    BOOL(1)
+}
+
+/// Every visible top-level window, menus and popups included, with its identity.
+pub fn all_window_ids() -> std::collections::HashMap<isize, WinId> {
+    let mut list: Vec<isize> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_all), LPARAM(&mut list as *mut _ as isize));
+    }
+    let mut starts: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    list.into_iter()
+        .filter_map(|hv| {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd(hv), Some(&mut pid)) };
+            let started = *starts.entry(pid).or_insert_with(|| process_start(pid));
+            Some((hv, WinId { hwnd: hv, pid, started }))
+        })
+        .collect()
+}
+
+/// Which modifier keys are physically down right now (the owner's or Jarvis's).
+pub fn modifiers_down() -> Vec<&'static str> {
+    let keys = [(VK_SHIFT, "shift"), (VK_CONTROL, "ctrl"), (VK_MENU, "alt"), (VK_LWIN, "win"), (VK_RWIN, "win")];
+    let mut out: Vec<&'static str> = Vec::new();
+    for (vk, name) in keys {
+        if unsafe { (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0 } && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// True when a physical modifier key is held (the user's, not ours).
 pub fn user_modifiers_down() -> bool {
     unsafe {

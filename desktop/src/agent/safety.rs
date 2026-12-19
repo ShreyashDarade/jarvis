@@ -64,12 +64,19 @@ pub fn secret_name(name: &str) -> bool {
 
 const SCRIPT_EXT: &[&str] = &["bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "reg", "lnk", "scr", "exe", "msi", "com", "pif"];
 
-/// Checks for the direct Windows commands that hold whatever the policy says.
-fn sys_hard(s: &Sys, policy: Policy) -> Option<String> {
+/// Checks for the direct Windows commands that hold whatever the policy says. With a workspace
+/// folder set (Settings), files change only inside it; reading stays possible anywhere.
+fn sys_hard(s: &Sys, policy: Policy, workspace: Option<&std::path::Path>) -> Option<String> {
     let path_of = |p: &str| control::resolve(p);
     let guard_change = |p: &str| -> Option<String> {
         let path = path_of(p);
-        control::protected(&path).then(|| format!("{} is a system or protected location; Jarvis never changes it", path.display()))
+        if control::protected(&path) {
+            return Some(format!("{} is a system or protected location; Jarvis never changes it", path.display()));
+        }
+        match workspace {
+            Some(ws) if !inside(&path, ws) => Some(format!("{} is outside the workspace folder {} chosen in Settings", path.display(), ws.display())),
+            _ => None,
+        }
     };
     match s {
         Sys::FileRead { path } | Sys::FileList { path } => {
@@ -111,8 +118,36 @@ fn sys_consequential(s: &Sys) -> Option<String> {
     }
 }
 
+/// True when `path` is `root` or lies under it (case-insensitive, `..` resolved lexically).
+pub fn inside(path: &std::path::Path, root: &std::path::Path) -> bool {
+    fn norm(p: &std::path::Path) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str().to_string_lossy().to_lowercase().trim_end_matches(['\\', '/']).to_string()),
+            }
+        }
+        out
+    }
+    let (p, r) = (norm(path), norm(root));
+    !r.is_empty() && p.len() >= r.len() && p[..r.len()] == r[..]
+}
+
 pub fn deny_typed(text: &str) -> Option<String> {
+    if let Some(c) = text.chars().find(|c| hidden_char(*c)) {
+        return Some(format!("the text holds a control character (U+{:04X}); Jarvis types only visible text, line breaks and tabs", c as u32));
+    }
     deny_text().is_match(text).then(|| "the text contains a destructive system command".to_string())
+}
+
+/// Characters that are never typed: control codes other than line break and tab, and the
+/// invisible direction and zero-width marks that can hide what text really says.
+fn hidden_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t' | '\r')) || matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF)
 }
 
 pub fn blocked_process(p: &str) -> bool {
@@ -150,12 +185,16 @@ pub struct Where<'a> {
     /// Name of the field the last typing went into.
     pub last_field: Option<&'a str>,
     pub typed_since_click: bool,
+    /// Everything typed since the last click or Enter, checked again when Enter submits it.
+    pub typed: &'a str,
+    /// Files change only inside this folder, when set.
+    pub workspace: Option<&'a std::path::Path>,
 }
 
 pub fn assess(cmd: &Cmd, mode: Mode, policy: Policy, w: &Where) -> Verdict {
     // Reading files can send secrets to the model, so it is checked even though it does not act.
     if let Cmd::Sys(s) = cmd {
-        if let Some(r) = sys_hard(s, policy) {
+        if let Some(r) = sys_hard(s, policy, w.workspace) {
             return Verdict::Deny(r);
         }
     }
@@ -172,20 +211,26 @@ pub fn assess(cmd: &Cmd, mode: Mode, policy: Policy, w: &Where) -> Verdict {
                 return Verdict::Deny(r);
             }
         }
-        Cmd::Run { command } => {
+        Cmd::Run { command } | Cmd::Code { source: command, .. } | Cmd::ToolMake { source: command, .. } => {
             if let Some(r) = deny_typed(command) {
                 return Verdict::Deny(r);
             }
         }
         _ => {}
     }
-    if !matches!(cmd, Cmd::Open { .. } | Cmd::Run { .. } | Cmd::Sys(_)) && blocked_process(w.process) {
+    if !matches!(cmd, Cmd::Open { .. } | Cmd::Run { .. } | Cmd::Code { .. } | Cmd::ToolMake { .. } | Cmd::ToolRun { .. } | Cmd::Sys(_)) && blocked_process(w.process) {
         return Verdict::Deny(format!("input into {} is not allowed (shells, system dialogs and password managers are off limits)", w.process));
     }
     if matches!(w.element, Some((_, "(password)"))) && matches!(cmd, Cmd::Type { .. } | Cmd::TypeEl { .. } | Cmd::SetEl { .. } | Cmd::Paste { .. }) {
         return Verdict::Deny("Jarvis never types into password fields".into());
     }
     if let Cmd::Press { keys } = cmd {
+        // Pieces typed separately can add up to a destructive command: check the whole line on Enter.
+        if (is(keys, &["enter"]) || is(keys, &["ctrl", "enter"])) && w.typed_since_click {
+            if let Some(r) = deny_typed(w.typed) {
+                return Verdict::Deny(format!("not submitted: {r}"));
+            }
+        }
         if is(keys, &["ctrl", "alt", "delete"]) || is(keys, &["ctrl", "shift", "escape"]) || is(keys, &["alt", "tab"]) {
             return Verdict::Deny("that shortcut reaches the system, not the app".into());
         }
@@ -193,9 +238,24 @@ pub fn assess(cmd: &Cmd, mode: Mode, policy: Policy, w: &Where) -> Verdict {
     if mode == Mode::DryRun {
         return Verdict::Plan;
     }
+    if let Some(r) = consequential(cmd, w) {
+        let code = matches!(cmd, Cmd::Run { .. } | Cmd::Code { .. } | Cmd::ToolMake { .. } | Cmd::ToolRun { .. });
+        let allowed = if code { policy.allow_commands } else { policy.allow_consequential };
+        if !allowed {
+            let hint = if code { " Use the file, window, clip, volume, processes or open commands instead; they need no shell." } else { "" };
+            return Verdict::Deny(format!("skipped: it {r}, and setup did not allow that.{hint}"));
+        }
+    }
+    Verdict::Allow
+}
+
+/// Why a step is consequential (sends, deletes, pays, closes, runs a command), if it is.
+pub fn consequential(cmd: &Cmd, w: &Where) -> Option<String> {
     let mut reason: Option<String> = None;
     match cmd {
         Cmd::Run { .. } => reason = Some("runs a command on this PC".into()),
+        Cmd::Code { .. } | Cmd::ToolRun { .. } => reason = Some("runs code (in the sandbox, which cannot change your files)".into()),
+        Cmd::ToolMake { .. } => reason = Some("saves code as a tool".into()),
         Cmd::Press { keys } => {
             let close: [&[&str]; 4] = [&["alt", "f4"], &["ctrl", "w"], &["ctrl", "q"], &["ctrl", "shift", "w"]];
             let send: [&[&str]; 2] = [&["ctrl", "enter"], &["alt", "s"]];
@@ -231,12 +291,5 @@ pub fn assess(cmd: &Cmd, mode: Mode, policy: Policy, w: &Where) -> Verdict {
         }
         _ => {}
     }
-    if let Some(r) = reason {
-        let allowed = if matches!(cmd, Cmd::Run { .. }) { policy.allow_commands } else { policy.allow_consequential };
-        if !allowed {
-            let hint = if matches!(cmd, Cmd::Run { .. }) { " Use the file, window, clip, volume, processes or open commands instead; they need no shell." } else { "" };
-            return Verdict::Deny(format!("skipped: it {r}, and setup did not allow that.{hint}"));
-        }
-    }
-    Verdict::Allow
+    reason
 }

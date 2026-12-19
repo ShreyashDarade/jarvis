@@ -1,7 +1,8 @@
 //! Low-level keyboard and mouse hooks: the human always wins.
 //!
-//! Listen-only (events are passed on), except two global shortcuts that are swallowed:
-//! Ctrl+Shift+Space summons Jarvis and Ctrl+Alt+K kills it. Events Jarvis injected carry TAG and
+//! Listen-only (events are passed on), except three global shortcuts that are swallowed:
+//! Ctrl+Shift+Space summons Jarvis, Ctrl+Alt+X stops the running task (Jarvis stays open) and
+//! Ctrl+Alt+K kills Jarvis. Events Jarvis injected carry TAG and
 //! are ignored. While a task runs, a physical key, button, wheel or three quick mouse moves
 //! interrupt it; Escape twice within one second stops it. Keys typed into Jarvis's own window are
 //! steering, not a takeover.
@@ -22,6 +23,11 @@ pub static HOOKS_OK: AtomicBool = AtomicBool::new(false);
 pub static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 pub static STOPS: AtomicU64 = AtomicU64::new(0);
 pub static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+/// The owner's last input of each kind; each kind has its own quiet period before Jarvis resumes.
+static LAST_KEY_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WHEEL_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_MOVE_MS: AtomicU64 = AtomicU64::new(0);
 pub static UI_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_ESC: AtomicU64 = AtomicU64::new(0);
 static MOVES: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
@@ -30,6 +36,8 @@ static MOVES: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
 pub enum HookEvent {
     Interrupt(&'static str),
     EscTwice,
+    /// Ctrl+Alt+X: stop the task, keep Jarvis open.
+    StopKey,
     Summon,
     Kill,
 }
@@ -67,8 +75,16 @@ unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             LAST_INPUT_MS.store(now(), Ordering::Relaxed);
             let vk = VIRTUAL_KEY(k.vkCode as u16);
             let ctrl = down(VK_CONTROL);
+            if !jarvis_focused() {
+                LAST_KEY_MS.store(now(), Ordering::Relaxed);
+            }
             if vk == VK_K && ctrl && down(VK_MENU) {
                 emit(HookEvent::Kill);
+                return LRESULT(1);
+            }
+            if vk == VK_X && ctrl && down(VK_MENU) {
+                STOPS.fetch_add(1, Ordering::SeqCst);
+                emit(HookEvent::StopKey);
                 return LRESULT(1);
             }
             if vk == VK_SPACE && ctrl && down(VK_SHIFT) {
@@ -101,9 +117,16 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
             let t = now();
             LAST_INPUT_MS.store(t, Ordering::Relaxed);
             match w.0 as u32 {
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => interrupt("click"),
-                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => interrupt("scroll"),
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                    LAST_CLICK_MS.store(t, Ordering::Relaxed);
+                    interrupt("click")
+                }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    LAST_WHEEL_MS.store(t, Ordering::Relaxed);
+                    interrupt("scroll")
+                }
                 WM_MOUSEMOVE => {
+                    LAST_MOVE_MS.store(t, Ordering::Relaxed);
                     let mut q = MOVES.lock();
                     q.push_back(t);
                     while q.front().is_some_and(|f| t - *f > 250) {
@@ -148,6 +171,12 @@ pub fn start(tx: Sender<HookEvent>) {
         .expect("hook thread");
 }
 
-pub fn idle_ms() -> u64 {
-    now().saturating_sub(LAST_INPUT_MS.load(Ordering::Relaxed))
+/// Quiet periods after the owner's own input, by kind: a key (they may still be typing) 2 s, a
+/// click 1.5 s, the wheel 1 s, pointer movement 0.7 s.
+const QUIET: [(&AtomicU64, u64, &str); 4] = [(&LAST_KEY_MS, 2000, "keyboard"), (&LAST_CLICK_MS, 1500, "click"), (&LAST_WHEEL_MS, 1000, "scroll"), (&LAST_MOVE_MS, 700, "pointer")];
+
+/// None when every kind of input has been quiet for its period; else the kind still settling.
+pub fn not_quiet() -> Option<&'static str> {
+    let t = now();
+    QUIET.iter().find(|(at, ms, _)| t.saturating_sub(at.load(Ordering::Relaxed)) < *ms).map(|q| q.2)
 }

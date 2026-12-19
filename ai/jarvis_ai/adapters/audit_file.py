@@ -4,6 +4,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..scrub import scrub
+
 
 class FileAuditLog:
     def __init__(self, path: Path):
@@ -11,6 +13,6 @@ class FileAuditLog:
         self._lock = threading.Lock()
 
     def record(self, kind: str, **data: Any) -> None:
-        line = json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "src": "ai", "kind": kind, **data})
+        line = scrub(json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "src": "ai", "kind": kind, **data}, default=str))
         with self._lock, self._path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")

@@ -5,6 +5,8 @@
 mod agent;
 mod app;
 mod bus;
+mod install;
+mod mcp;
 mod providers;
 mod server;
 mod settings;
@@ -27,10 +29,85 @@ const CONSOLE: (f64, f64) = (1120.0, 720.0);
 /// between launches. Falls back to any free port if taken.
 const PORT: u16 = 47821;
 
+/// A plain Windows message box (used before the window exists, and by --install/--uninstall).
+fn message(text: &str, error: bool) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("Jarvis"), if error { MB_ICONERROR } else { MB_ICONINFORMATION });
+    }
+}
+
+/// Asks a running Jarvis (found through runtime.json) to quit, and waits for it to go.
+fn quit_running() {
+    let info: serde_json::Value = std::fs::read_to_string(util::data_dir().join("runtime.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let (Some(port), Some(token)) = (info["port"].as_u64(), info["token"].as_str()) else { return };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let _ = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/api/window"))
+            .header("x-jarvis-token", token)
+            .json(&serde_json::json!({ "action": "quit" }))
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    });
+}
+
 fn main() {
     sys::set_dpi_aware();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &str| args.iter().any(|x| x.eq_ignore_ascii_case(a));
+    if has("--mcp") {
+        mcp::stdio_bridge();
+        return;
+    }
+    // --quiet: no message boxes (scripted installs); the outcome is in the log and the exit code.
+    let quiet = has("--quiet");
+    if has("--uninstall") {
+        quit_running();
+        match install::uninstall(has("--purge")) {
+            Ok(_) if quiet => {}
+            Err(e) if quiet => {
+                util::error("install", format!("uninstall failed: {e}"));
+                std::process::exit(1);
+            }
+            Ok(state) => message(&format!("Jarvis is uninstalled.\n\n{state}\n\nYour settings stay in {} unless you uninstall with --purge.", util::data_dir().display()), false),
+            Err(e) => message(&format!("Uninstall failed: {e}"), true),
+        }
+        return;
+    }
+    if has("--install") {
+        match install::install(!has("--no-desktop")) {
+            Ok(_) if quiet => {}
+            Err(e) if quiet => {
+                util::error("install", format!("install failed: {e}"));
+                std::process::exit(1);
+            }
+            Ok(path) => {
+                message(&format!("Jarvis is installed for this user.\n\n{}\n\nStart menu and desktop icons are ready; remove it in Settings > Apps.", install::verify()), false);
+                if !install::installed() {
+                    let _ = std::process::Command::new(path).spawn();
+                }
+            }
+            Err(e) => message(&format!("Install failed: {e}"), true),
+        }
+        return;
+    }
+    let background = has("--background");
     if !sys::single_instance() {
         return;
+    }
+    // The window is a WebView2 page: check the runtime is there before anything else.
+    match wry::webview_version() {
+        Ok(v) if v.split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0) >= 100 => {}
+        other => {
+            util::error("startup", format!("WebView2 runtime missing or too old: {other:?}"));
+            message("Jarvis needs the Microsoft Edge WebView2 Runtime (it is part of Windows 11; on older PCs install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703).", true);
+            let _ = std::process::Command::new("explorer.exe").arg("https://go.microsoft.com/fwlink/p/?LinkId=2124703").spawn();
+            return;
+        }
     }
     util::prune_logs(14);
     std::panic::set_hook(Box::new(|p| {
@@ -61,8 +138,31 @@ fn main() {
         app.spawn_background();
     }
 
+    // Tray icon: Jarvis stays reachable while its window is hidden.
+    {
+        let (ttx, trx) = std::sync::mpsc::channel();
+        win::tray::start(ttx);
+        win::tray::set_tooltip("Jarvis · ready");
+        let (app3, proxy3) = (app.clone(), event_loop.create_proxy());
+        std::thread::spawn(move || {
+            for e in trx {
+                util::info("tray", format!("{e:?}"));
+                match e {
+                    win::tray::TrayEvent::Toggle => { let _ = proxy3.send_event(UiCmd::Toggle); }
+                    win::tray::TrayEvent::Show => { let _ = proxy3.send_event(UiCmd::Expand); }
+                    win::tray::TrayEvent::Stop => { app3.stop_task("stopped from the tray"); }
+                    win::tray::TrayEvent::Quit => { let _ = proxy3.send_event(UiCmd::Quit); }
+                }
+            }
+        });
+    }
+    let icon = {
+        use tao::platform::windows::IconExtWindows;
+        tao::window::Icon::from_resource(1, None).ok()
+    };
     let window = WindowBuilder::new()
         .with_title("Jarvis")
+        .with_window_icon(icon)
         .with_decorations(false)
         .with_undecorated_shadow(true)
         .with_always_on_top(true)
@@ -117,7 +217,8 @@ fn main() {
         })
         .build(&window)
         .expect("webview (needs the Microsoft Edge WebView2 runtime)");
-    window.set_visible(true);
+    // Started with Windows (--background): stay in the tray until summoned.
+    window.set_visible(!(background && !first_run));
     util::info("startup", format!("window ready ({}); WebView2 {}", if first_run { "first run: setup" } else { "pill" }, wry::webview_version().unwrap_or_else(|_| "unknown".into())));
 
     let mut expanded = first_run;
@@ -179,11 +280,13 @@ fn main() {
                 UiCmd::Quit => {
                     util::info("shutdown", "quit from the window");
                     app2.stop_task("Jarvis closed");
+                    win::tray::remove();
                     *flow = ControlFlow::Exit;
                 }
             },
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 app2.stop_task("Jarvis closed");
+                win::tray::remove();
                 *flow = ControlFlow::Exit;
             }
             _ => {}

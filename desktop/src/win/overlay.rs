@@ -21,6 +21,25 @@ pub enum Shape {
     Arrow { x1: i32, y1: i32, x2: i32, y2: i32 },
     Label { x: i32, y: i32 },
     Target { x: i32, y: i32 },
+    Line { x1: i32, y1: i32, x2: i32, y2: i32 },
+    /// A translucent filled area, like a marker over text.
+    Highlight { r: Rect },
+    /// A freehand pen stroke through these points.
+    Pen { pts: Vec<(i32, i32)> },
+    /// A note card: a title and wrapped body text in a panel.
+    Card { x: i32, y: i32, title: String, body: String },
+}
+
+/// How guide drawings look; the model can restyle them ("style red 5").
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+    pub color: (u8, u8, u8),
+    pub width: f32,
+}
+impl Default for Style {
+    fn default() -> Self {
+        Style { color: ACCENT, width: 3.0 }
+    }
 }
 
 pub enum Ov {
@@ -28,6 +47,8 @@ pub enum Ov {
     Clear,
     Cursor(Option<(i32, i32)>),
     Status(Option<String>),
+    /// New drawings use this style (existing ones keep theirs).
+    Style(Style),
 }
 
 #[derive(Clone)]
@@ -66,6 +87,7 @@ struct Item {
     shape: Shape,
     label: Option<String>,
     until: u64,
+    style: Style,
 }
 
 struct Painter {
@@ -79,11 +101,44 @@ impl Painter {
         p.anti_alias = true;
         p
     }
-    fn stroke(pm: &mut Pixmap, path: &tiny_skia::Path, width: f32) {
-        let halo = Stroke { width: width + 3.0, ..Default::default() };
+    fn stroke(pm: &mut Pixmap, path: &tiny_skia::Path, st: Style) {
+        let halo = Stroke { width: st.width + 3.0, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
         pm.stroke_path(path, &Self::paint(INK, 150), &halo, Transform::identity(), None);
-        let s = Stroke { width, ..Default::default() };
-        pm.stroke_path(path, &Self::paint(ACCENT, 255), &s, Transform::identity(), None);
+        let s = Stroke { width: st.width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+        pm.stroke_path(path, &Self::paint(st.color, 255), &s, Transform::identity(), None);
+    }
+    /// Splits text into lines no wider than `max` pixels.
+    fn wrap(&self, t: &str, px: f32, max: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for word in t.split_whitespace() {
+            let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if self.text_width(&next, px) > max && !cur.is_empty() {
+                lines.push(std::mem::replace(&mut cur, word.to_string()));
+            } else {
+                cur = next;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        lines
+    }
+    fn card(&self, pm: &mut Pixmap, x: f32, y: f32, title: &str, body: &str, st: Style) {
+        let w = 340.0;
+        let lines = self.wrap(body, 14.0, w - 28.0);
+        let h = 46.0 + lines.len().min(12) as f32 * 20.0 + 10.0;
+        let (x, y) = (x.min(pm.width() as f32 - w - 4.0).max(4.0), y.min(pm.height() as f32 - h - 4.0).max(4.0));
+        if let Some(r) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+            pm.fill_path(&PathBuilder::from_rect(r), &Self::paint(INK, 238), FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(bar) = tiny_skia::Rect::from_xywh(x, y, w, 4.0) {
+            pm.fill_rect(bar, &Self::paint(st.color, 255), Transform::identity(), None);
+        }
+        self.text(pm, x + 14.0, y + 30.0, &crate::util::clip(title, 40), 16.0, (255, 255, 255));
+        for (i, l) in lines.iter().take(12).enumerate() {
+            self.text(pm, x + 14.0, y + 54.0 + i as f32 * 20.0, l, 14.0, (214, 226, 230));
+        }
     }
     fn text_width(&self, t: &str, px: f32) -> f32 {
         self.font.as_ref().map_or(t.len() as f32 * px * 0.55, |f| t.chars().map(|c| f.metrics(c, px).advance_width).sum())
@@ -179,6 +234,7 @@ fn run(rx: Receiver<Ov>) {
         let painter = Painter { font };
         let mut pm = Pixmap::new(v.w() as u32, v.h() as u32).expect("pixmap");
         let mut items: Vec<Item> = Vec::new();
+        let mut style = Style::default();
         let mut cursor: Option<(i32, i32)> = None;
         let mut status: Option<String> = None;
         let mut dirty = true;
@@ -193,24 +249,21 @@ fn run(rx: Receiver<Ov>) {
             match rx.recv_timeout(Duration::from_millis(if items.is_empty() { 250 } else { 33 })) {
                 Ok(o) => {
                     dirty = true;
-                    match o {
+                    let mut apply = |o: Ov| match o {
                         Ov::Add(s, l, ttl) => {
-                            items.push(Item { shape: s, label: l, until: now_ms() + ttl });
-                            if items.len() > 40 {
+                            items.push(Item { shape: s, label: l, until: now_ms() + ttl, style });
+                            if items.len() > 60 {
                                 items.remove(0);
                             }
                         }
                         Ov::Clear => items.clear(),
                         Ov::Cursor(c) => cursor = c,
                         Ov::Status(s) => status = s,
-                    }
+                        Ov::Style(s) => style = s,
+                    };
+                    apply(o);
                     while let Ok(o) = rx.try_recv() {
-                        match o {
-                            Ov::Add(s, l, ttl) => items.push(Item { shape: s, label: l, until: now_ms() + ttl }),
-                            Ov::Clear => items.clear(),
-                            Ov::Cursor(c) => cursor = c,
-                            Ov::Status(s) => status = s,
-                        }
+                        apply(o);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -241,7 +294,7 @@ fn run(rx: Receiver<Ov>) {
                         let mut pb = PathBuilder::new();
                         pb.push_circle(cx, cy, 14.0);
                         if let Some(p) = pb.finish() {
-                            Painter::stroke(&mut pm, &p, 3.0);
+                            Painter::stroke(&mut pm, &p, it.style);
                         }
                         let mut pb = PathBuilder::new();
                         pb.push_circle(cx, cy, 3.5);
@@ -254,7 +307,7 @@ fn run(rx: Receiver<Ov>) {
                         let (x, y) = off(r.left, r.top);
                         if let Some(rr) = tiny_skia::Rect::from_xywh(x, y, r.w() as f32, r.h() as f32) {
                             let p = PathBuilder::from_rect(rr);
-                            Painter::stroke(&mut pm, &p, 3.0);
+                            Painter::stroke(&mut pm, &p, it.style);
                         }
                         anchor = (x, y - 32.0);
                     }
@@ -263,7 +316,7 @@ fn run(rx: Receiver<Ov>) {
                         let mut pb = PathBuilder::new();
                         pb.push_circle(cx, cy, (*r).max(6) as f32);
                         if let Some(p) = pb.finish() {
-                            Painter::stroke(&mut pm, &p, 3.0);
+                            Painter::stroke(&mut pm, &p, it.style);
                         }
                         anchor = (cx + *r as f32 + 8.0, cy - 13.0);
                     }
@@ -279,11 +332,46 @@ fn run(rx: Receiver<Ov>) {
                             pb.line_to(bx + 16.0 * (ang + d).cos(), by + 16.0 * (ang + d).sin());
                         }
                         if let Some(p) = pb.finish() {
-                            Painter::stroke(&mut pm, &p, 3.0);
+                            Painter::stroke(&mut pm, &p, it.style);
                         }
                         anchor = (ax + 6.0, ay - 32.0);
                     }
                     Shape::Label { x, y } => anchor = off(*x, *y),
+                    Shape::Line { x1, y1, x2, y2 } => {
+                        let (ax, ay) = off(*x1, *y1);
+                        let (bx, by) = off(*x2, *y2);
+                        let mut pb = PathBuilder::new();
+                        pb.move_to(ax, ay);
+                        pb.line_to(bx, by);
+                        if let Some(p) = pb.finish() {
+                            Painter::stroke(&mut pm, &p, it.style);
+                        }
+                        anchor = (ax + 6.0, ay - 32.0);
+                    }
+                    Shape::Highlight { r } => {
+                        let (x, y) = off(r.left, r.top);
+                        if let Some(rr) = tiny_skia::Rect::from_xywh(x, y, r.w().max(2) as f32, r.h().max(2) as f32) {
+                            pm.fill_rect(rr, &Painter::paint(it.style.color, 70), Transform::identity(), None);
+                        }
+                        anchor = (x, y - 32.0);
+                    }
+                    Shape::Pen { pts } => {
+                        let mut pb = PathBuilder::new();
+                        for (k, (px, py)) in pts.iter().enumerate() {
+                            let (sx, sy) = off(*px, *py);
+                            if k == 0 { pb.move_to(sx, sy) } else { pb.line_to(sx, sy) }
+                        }
+                        if let Some(p) = pb.finish() {
+                            Painter::stroke(&mut pm, &p, it.style);
+                        }
+                        let (fx, fy) = pts.first().map(|p| off(p.0, p.1)).unwrap_or((0.0, 0.0));
+                        anchor = (fx + 6.0, fy - 32.0);
+                    }
+                    Shape::Card { x, y, title, body } => {
+                        let (cx, cy) = off(*x, *y);
+                        painter.card(&mut pm, cx, cy, title, body, it.style);
+                        anchor = (cx, cy - 32.0);
+                    }
                 }
                 if let Some(l) = &it.label {
                     painter.chip(&mut pm, anchor.0.max(4.0), anchor.1.max(4.0), &crate::util::clip(l, 90), true);

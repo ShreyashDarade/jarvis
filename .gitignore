@@ -15,7 +15,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
-
+.claude/
 # ---- Build artefacts and packages ----
 *.exe
 *.msi
@@ -52,3 +52,7 @@ desktop.ini
 COMBINED_FEATURES_JARVIS_SKYDIVE_FREEFALL.md
 JARVIS_VS_SKYDIVE_GAP_ANALYSIS.md
 SKYDIVE_REVERSE_ENGINEERING_AND_JARVIS_BLUEPRINT.md
+
+# Deep-research notes and reports (local only)
+research_notes/
+reports/

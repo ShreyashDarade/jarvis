@@ -17,11 +17,20 @@
       <p>AI voice assistant</p>
     </div>
 
-    <div class="kill-wrap">
-      <button id="kill" class="btn danger" type="button" aria-describedby="kill-hint">Kill switch</button>
-      <span id="kill-hint" class="kbd-hint"><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>K</kbd> works anywhere</span>
+    <div class="top-actions">
+      <button id="open-memory" class="btn small" type="button" aria-haspopup="dialog">History &amp; privacy</button>
+      <div class="kill-wrap">
+        <button id="kill" class="btn danger" type="button" aria-describedby="kill-hint">Kill switch</button>
+        <span id="kill-hint" class="kbd-hint"><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>K</kbd> quits, <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>X</kbd> stops the current work, anywhere</span>
+      </div>
     </div>
   </header>
+
+  <div id="resume" class="resume" role="status" hidden>
+    <span id="resume-text"></span>
+    <button id="resume-go" class="btn small" type="button">Resume</button>
+    <button id="resume-no" class="linkish" type="button">Dismiss</button>
+  </div>
 
   <main class="stage">
     <aside id="controls" class="panel" aria-labelledby="access-title">
@@ -42,11 +51,19 @@
         <div class="field"><label for="model-voice">Voice model</label><select id="model-voice" disabled><option>Loading…</option></select></div>
         <div class="field"><label for="model-backend">Agent model</label><select id="model-backend" disabled><option>Loading…</option></select></div>
         <div class="field"><label for="model-code">Code model</label><select id="model-code" disabled><option>Loading…</option></select></div>
+        <div class="field"><label for="model-checker">Checker model</label><select id="model-checker" disabled><option>Loading…</option></select>
+          <span class="hint">Small and cheap: rates risky steps 0–10 against what you asked; 7 or more is skipped.</span></div>
         <button id="refresh-models" class="btn small" type="button">Refresh models</button>
         <p id="provider-status" class="hint" role="status"></p>
         <p id="model-problems" class="hint" data-tone="warn" role="status" hidden></p>
         <p id="sandbox-status" class="hint" role="status" hidden></p>
         <p id="windows-ui-status" class="hint" role="status" hidden></p>
+      </fieldset>
+
+      <fieldset id="options" class="options-box">
+        <legend>Settings</legend>
+        <label class="check"><input type="checkbox" id="opt-risk_check"><span>Check risky steps with the checker model<small>Before send, delete, close or running a command. A step rated 7/10 or worse is skipped and logged. If the checker cannot answer, the step goes ahead as your setup allowed.</small></span></label>
+        <label class="check"><input type="checkbox" id="opt-keep_history"><span>Keep a history of requests<small>What you asked, what ran and how it ended, on this PC only. Turn it off to stop writing new entries.</small></span></label>
       </fieldset>
 
       <div class="actions">
@@ -81,8 +98,70 @@
         </ul>
       </div>
       <div id="log" class="log" role="log" aria-live="polite"></div>
+      <form id="request-form" class="request" autocomplete="off">
+        <label for="request-text" class="sr-only">Type a request</label>
+        <input id="request-text" type="text" maxlength="2000" placeholder="Type a request. “then …” waits its turn." enterkeyhint="send">
+        <div class="request-buttons">
+          <button id="request-send" class="btn small" type="submit">Send</button>
+          <button id="request-queue" class="btn small" type="button" title="Run this after the current work">Queue</button>
+          <button id="request-stop" class="btn small danger" type="button" hidden>Stop</button>
+        </div>
+      </form>
+      <div id="queue-box" class="queue-box" hidden>
+        <h3>Waiting</h3>
+        <ol id="queue-list" class="small-list"></ol>
+        <button id="queue-clear" class="linkish" type="button">Clear the queue</button>
+      </div>
     </aside>
   </main>
+
+  <div id="memory" class="setup-backdrop" hidden>
+    <section class="setup memory" role="dialog" aria-modal="true" aria-labelledby="memory-title">
+      <div class="panel-head"><h2 id="memory-title">History &amp; privacy</h2><button id="memory-close" class="btn small" type="button">Close</button></div>
+      <div id="tablist" class="tabs" role="tablist" aria-label="Sections">
+        <button role="tab" id="tab-history" aria-controls="pane-history" aria-selected="true" type="button">History</button>
+        <button role="tab" id="tab-routines" aria-controls="pane-routines" aria-selected="false" type="button">Routines</button>
+        <button role="tab" id="tab-notes" aria-controls="pane-notes" aria-selected="false" type="button">Notes &amp; tools</button>
+        <button role="tab" id="tab-privacy" aria-controls="pane-privacy" aria-selected="false" type="button">What leaves this PC</button>
+      </div>
+
+      <div id="pane-history" role="tabpanel" aria-labelledby="tab-history">
+        <p class="hint">Every request, what ran and how it ended. Open a finished one to save it as a routine.</p>
+        <label class="sr-only" for="history-q">Search history</label>
+        <input id="history-q" type="search" placeholder="Search history" maxlength="100">
+        <ol id="history-list" class="history-list"></ol>
+        <p id="history-empty" class="hint">Nothing yet. Requests you speak or type that use a tool show up here.</p>
+      </div>
+
+      <div id="pane-routines" role="tabpanel" aria-labelledby="tab-routines" hidden>
+        <p class="hint">A routine repeats the successful tool calls of a finished request, with no model. Say or type its name to run it; if a step fails, the model takes over.</p>
+        <ol id="routine-list" class="history-list"></ol>
+        <p id="routines-empty" class="hint">None yet. Open a finished request in History and press Save as routine.</p>
+      </div>
+
+      <div id="pane-notes" role="tabpanel" aria-labelledby="tab-notes" hidden>
+        <h3 class="section-label">Notes per program</h3>
+        <p class="hint">Jarvis saves a note when it learns something about a program, and shows it to the model only while that program is in front.</p>
+        <div id="notes-list"></div>
+        <p id="notes-empty" class="hint">None yet.</p>
+        <h3 class="section-label">Tools Jarvis saved</h3>
+        <p class="hint">Small scripts the coder agent saved. They run only in the sandbox, which cannot change your files. Deleting one takes effect from the next session.</p>
+        <ol id="tools-list" class="small-list"></ol>
+        <p id="tools-empty" class="hint">None. With sandboxed code allowed at setup and Docker running, Jarvis can save a script as a tool.</p>
+        <div class="reset" id="reset-row">
+          <span id="reset-warn" class="hint" data-tone="warn" role="alert" hidden></span>
+          <button id="reset-mem" class="btn small" type="button">Delete notes and history</button>
+          <button id="reset-yes" class="btn small danger" type="button" hidden>Delete</button>
+          <button id="reset-no" class="btn small" type="button" hidden>Keep</button>
+        </div>
+      </div>
+
+      <div id="pane-privacy" role="tabpanel" aria-labelledby="tab-privacy" hidden>
+        <p class="hint">Built from the models you have chosen right now.</p>
+        <div id="disclosure" class="sheet"></div>
+      </div>
+    </section>
+  </div>
 
   <div id="setup" class="setup-backdrop" hidden>
     <form class="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title" id="setup-form">

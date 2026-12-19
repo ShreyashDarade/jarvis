@@ -7,13 +7,15 @@
 //! writing the next one. The owner wins: real mouse or keyboard input cancels the rest of the turn
 //! and releases anything held; Escape twice stops the task.
 use super::dsl::{self, Button, Cmd, Lines, Sys};
+use super::helper::{self, Helpers};
+use super::memory;
 use crate::win::control;
 use super::prompt;
 use super::safety::{self, Verdict, Where};
 use crate::app::{App, Resolved, UiCmd};
 use crate::providers::chat::{self, Ev};
 use crate::settings::{Mode, MAX_NOTES, MAX_NOTE_CHARS};
-use crate::util::{audit, clip};
+use crate::util::{audit, clip, now_ms};
 use crate::win::capture::{self, Raw};
 use crate::win::input::{self, Btn, Held, Pace};
 use crate::win::overlay::{Ov, Shape};
@@ -22,7 +24,7 @@ use crate::win::uia::{El, ElAction};
 use crate::win::hooks;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -191,6 +193,30 @@ struct Exec {
     acted: bool,
     /// Text that read-type commands produced this turn; it goes to the model next turn.
     results: Vec<String>,
+    /// Everything typed since the last click or Enter (checked again when Enter submits it).
+    typed_text: String,
+    workspace: Option<std::path::PathBuf>,
+    /// The window keystrokes go to, as it was when Jarvis last chose it.
+    target_id: Option<sys::WinId>,
+    /// Top-level windows as they were when the model's screenshot was taken.
+    seen: std::collections::HashMap<isize, sys::WinId>,
+    /// Something on screen was acted on in this turn (later commands may land on its result).
+    turn_acted: bool,
+    /// The drawing style the model last chose.
+    style: crate::win::overlay::Style,
+    task_text: String,
+    /// The small checker model, when risk checks are on.
+    risk_model: Option<Resolved>,
+    /// Helper agents started with `delegate`, and their answers.
+    helpers: Arc<Helpers>,
+    /// Each step that ran, with its result (kept in the task history).
+    steps: Vec<String>,
+    /// Command lines that redo this task without a model; `replayable` turns false when a step
+    /// cannot be written down (a helper, a control with no name).
+    recipe: Vec<String>,
+    replayable: bool,
+    /// The picture covers every display (`look all`, or the setting).
+    all_displays: bool,
 }
 
 fn btn(b: Button) -> Btn {
@@ -301,9 +327,19 @@ impl Exec {
             element: el_owned.as_ref().map(|(r, n)| (r.as_str(), n.as_str())),
             last_field: self.last_field.as_deref(),
             typed_since_click: self.typed_since_click,
+            typed: &self.typed_text,
+            workspace: self.workspace.as_deref(),
         };
+        let risky = safety::consequential(cmd, &w);
         match safety::assess(cmd, self.mode, self.policy, &w) {
-            Verdict::Allow => None,
+            Verdict::Allow => match (risky, self.risk_model.clone()) {
+                (Some(why), Some(m)) if self.mode == Mode::Auto => {
+                    let what = format!("{} (it {why}) in {}{}", clip(line, 120), if process.is_empty() { "the front window" } else { process.as_str() },
+                        el_owned.as_ref().map(|(r, n)| format!(", on the {r} \"{}\"", clip(n, 40))).unwrap_or_default());
+                    self.risk(&m, &what).await
+                }
+                _ => None,
+            },
             Verdict::Deny(r) => Some(Outcome { status: Status::Denied, detail: r }),
             Verdict::Plan => {
                 if let Some((x, y)) = at {
@@ -370,7 +406,13 @@ impl Exec {
                 return Outcome { status: Status::Denied, detail: "outside the app Jarvis is bound to".into() };
             }
         }
-        if cmd.acts() || matches!(cmd, Cmd::Sys(_)) {
+        if !matches!(self.mode, Mode::DryRun | Mode::Guide) {
+            if let Some(why) = self.verify_target(&cmd, at) {
+                return Outcome { status: Status::Denied, detail: why };
+            }
+        }
+        // A click by name is checked when it resolves to a control (inside click_label).
+        if (cmd.acts() || matches!(cmd, Cmd::Sys(_))) && !matches!(cmd, Cmd::ClickLabel { .. }) || (matches!(cmd, Cmd::ClickLabel { .. }) && self.mode != Mode::Auto) {
             if let Some(o) = self.gate(line, &cmd, at).await {
                 return o;
             }
@@ -442,10 +484,22 @@ impl Exec {
                 self.clear_point(x, y).await;
                 self.input(move |p, c, rep, _| input::scroll(x, y, dy, dx, p, c, rep)).await.map(|_| format!("scrolled {dy}"))
             }
+            // Background first: a classic text box in a window that is not in front (the owner is
+            // typing in Jarvis, or the task is bound to a window) takes the text without focus.
+            Cmd::Type { text } if self.target != 0 && sys::foreground().map(|w| w.hwnd) != Some(self.target) && !text.contains('\t') && {
+                let (t, s) = (self.target, text.clone());
+                tokio::task::spawn_blocking(move || sys::bg_type(t, &s)).await.unwrap_or(false)
+            } => {
+                self.typed_text.push_str(&text);
+                self.typed_since_click = true;
+                self.acted = true;
+                Ok(format!("typed {} characters in the background (the window stayed where it was)", text.chars().count()))
+            }
             Cmd::Type { text } => match self.focus_target().await {
                 Err(e) => Err(e),
                 Ok(_) => {
                     let n = text.chars().count();
+                    self.typed_text.push_str(&text);
                     let r = self.input(move |p, c, _, _| input::type_text(&text, p, c)).await;
                     self.typed_since_click = true;
                     r.map(|_| format!("typed {n} characters"))
@@ -456,6 +510,7 @@ impl Exec {
                 let (x, y) = e.rect.center();
                 self.clear_point(x, y).await;
                 let len = text.chars().count();
+                let typed = text.clone();
                 let r = self
                     .input(move |p, c, rep, h| {
                         input::click(x, y, Btn::Left, 1, p, c, rep, h)?;
@@ -464,6 +519,7 @@ impl Exec {
                     })
                     .await;
                 self.after_click(x, y);
+                self.typed_text = typed;
                 self.last_field = Some(e.name.clone());
                 self.typed_since_click = true;
                 r.map(|_| format!("typed {len} characters into #{n}"))
@@ -488,6 +544,7 @@ impl Exec {
                         .await;
                         if enter {
                             self.typed_since_click = false;
+                            self.typed_text.clear();
                         }
                         r.map(|_| format!("pressed {label}"))
                     }
@@ -590,6 +647,163 @@ impl Exec {
                 ov.shape(Shape::Label { x: sx, y: sy }, Some(text), 15_000);
                 Ok("wrote a label".into())
             }
+            Cmd::Line { x1, y1, x2, y2, label } => {
+                let (ax, ay) = self.map.to_screen(x1, y1);
+                let (bx, by) = self.map.to_screen(x2, y2);
+                ov.shape(Shape::Line { x1: ax, y1: ay, x2: bx, y2: by }, label, 15_000);
+                Ok("drew a line".into())
+            }
+            Cmd::Highlight { x, y, w, h, label } => {
+                let (ax, ay) = self.map.to_screen(x, y);
+                let (bx, by) = self.map.to_screen(x + w, y + h);
+                ov.shape(Shape::Highlight { r: Rect { left: ax.min(bx), top: ay.min(by), right: ax.max(bx), bottom: ay.max(by) } }, label, 15_000);
+                Ok("highlighted an area".into())
+            }
+            Cmd::Pen { pts } => {
+                let pts: Vec<(i32, i32)> = pts.iter().map(|(x, y)| self.map.to_screen(*x, *y)).collect();
+                let n = pts.len();
+                ov.shape(Shape::Pen { pts }, None, 15_000);
+                Ok(format!("drew a stroke through {n} points"))
+            }
+            Cmd::Card { x, y, title, body } => {
+                let (sx, sy) = self.map.to_screen(x, y);
+                ov.shape(Shape::Card { x: sx, y: sy, title, body }, None, 30_000);
+                Ok("showed a card".into())
+            }
+            Cmd::Style { color, width, reset } => {
+                let mut st = if reset { crate::win::overlay::Style::default() } else { self.style };
+                if let Some(c) = color {
+                    st.color = c;
+                }
+                if let Some(w) = width {
+                    st.width = w;
+                }
+                self.style = st;
+                ov.send(Ov::Style(st));
+                Ok(format!("drawing in rgb{:?}, {} px", st.color, st.width))
+            }
+            Cmd::ClickLabel { label, button, count } => self.click_label(&label, button, count).await,
+            Cmd::Code { lang, source } => {
+                let n = source.lines().count();
+                match tokio::task::spawn_blocking(move || super::tools::run_code(&lang, &source, &[])).await {
+                    Ok(Ok(out)) => {
+                        self.results.push(format!("Code result: {out}"));
+                        Ok(format!("ran {n} line(s) in the sandbox; output in Results"))
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow!(e.to_string())),
+                }
+            }
+            Cmd::ToolMake { name, lang, source, description } => super::tools::make(&name, &lang, &source, &description),
+            Cmd::ToolRun { name, args } => match super::tools::get(&name) {
+                None => Err(anyhow!("no tool named \"{name}\"; tool list shows them")),
+                Some(t) => {
+                    let label = t.name.clone();
+                    match tokio::task::spawn_blocking(move || super::tools::run_code(&t.lang, &t.source, &args)).await {
+                        Ok(Ok(out)) => {
+                            self.results.push(format!("Tool {label}: {out}"));
+                            Ok(format!("ran tool {label}; output in Results"))
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(anyhow!(e.to_string())),
+                    }
+                }
+            },
+            Cmd::ToolList => {
+                let s = super::tools::summary();
+                self.results.push(if s.is_empty() { "No tools saved yet.".into() } else { format!("Tools: {s}") });
+                Ok("listed tools; in Results".into())
+            }
+            Cmd::Listen { secs } => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let st = stop.clone();
+                let shared = self.shared.clone();
+                let watch = tokio::spawn(async move {
+                    while !shared.stopped() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    st.store(true, Ordering::SeqCst);
+                });
+                let rec = tokio::task::spawn_blocking(move || crate::win::loopback::record(secs, &stop)).await;
+                watch.abort();
+                match rec {
+                    Ok(Ok((wav, peak))) => {
+                        if peak < 0.003 {
+                            self.results.push(format!("The computer played nothing audible for {secs:.0} s."));
+                            Ok("heard silence".into())
+                        } else {
+                            match crate::app::transcribe_any(&self.app, wav).await {
+                                Ok((text, how)) => {
+                                    self.results.push(format!("The computer's sound for {secs:.0} s, transcribed ({how}): {}", if text.trim().is_empty() { "(no words; music or noise)".into() } else { text }));
+                                    Ok("listened; words in Results".into())
+                                }
+                                Err(e) => Err(anyhow!("heard sound but could not transcribe it: {e}")),
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow!(e.to_string())),
+                }
+            }
+            Cmd::Ocr { area } => {
+                let full = self.map.src;
+                let r = match area {
+                    Some((x, y, w, h)) => {
+                        let (ax, ay) = self.map.to_screen(x, y);
+                        let (bx, by) = self.map.to_screen(x + w, y + h);
+                        Rect { left: ax.min(bx), top: ay.min(by), right: ax.max(bx).max(ax.min(bx) + 8), bottom: ay.max(by).max(ay.min(by) + 8) }
+                    }
+                    None => full,
+                };
+                let map = self.map;
+                match tokio::task::spawn_blocking(move || -> Result<Vec<(String, i32, i32)>> {
+                    let raw = capture::grab(r)?;
+                    let lines = crate::win::ocr::recognize(&raw.bgra, raw.w, raw.h)?;
+                    Ok(lines.into_iter().map(|l| { let (cx, cy) = l.rect.center(); (l.text, r.left + cx, r.top + cy) }).collect())
+                }).await {
+                    Ok(Ok(lines)) => {
+                        let n = lines.len();
+                        let text = lines.iter().take(200).map(|(t, x, y)| { let (mx, my) = map.to_model(*x, *y); format!("\"{}\" @{mx},{my}", t.replace('"', "'")) }).collect::<Vec<_>>().join("\n");
+                        self.results.push(if n == 0 { "Text recognition found no text there.".into() } else { format!("Text on screen ({n} lines, centre points):\n{text}") });
+                        Ok(format!("read {n} line(s) of text; in Results"))
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow!(e.to_string())),
+                }
+            }
+            Cmd::Look { all } => {
+                self.all_displays = all;
+                Ok(if all { "the next picture shows every display".into() } else { "the next picture shows the working display".into() })
+            }
+            Cmd::Delegate { goal } => {
+                let s = self.app.settings.read().clone();
+                match self.app.resolve(&s.actor) {
+                    Some(m) => {
+                        helper::spawn(self.app.clone(), m, s, goal.clone(), self.run.clone(), self.helpers.clone());
+                        self.replayable = false;
+                        Ok(format!("a helper is working on \"{}\"; its answer arrives in Results", clip(&goal, 50)))
+                    }
+                    None => Err(anyhow!("no model for a helper")),
+                }
+            }
+            Cmd::NoteApp { text } => {
+                let app_name = app_key(self.target);
+                if app_name.is_empty() {
+                    Err(anyhow!("no app in front to note this for"))
+                } else {
+                    let mut s = self.app.settings.write();
+                    let t = clip(text.trim(), MAX_NOTE_CHARS);
+                    let list = s.app_notes.entry(app_name.clone()).or_default();
+                    if !t.is_empty() && !list.contains(&t) {
+                        list.push(t);
+                        while list.len() > 15 {
+                            list.remove(0);
+                        }
+                    }
+                    s.save();
+                    Ok(format!("noted for {app_name}"))
+                }
+            }
             Cmd::Clear => {
                 ov.send(Ov::Clear);
                 Ok("cleared drawings".into())
@@ -604,6 +818,7 @@ impl Exec {
                 self.acted = true;
                 self.last_field = Some(e.name.clone());
                 self.typed_since_click = true;
+                self.typed_text = text.clone();
                 match self.app.uia.act(n, ElAction::SetValue(text.clone())).await {
                     Ok(_) => Ok(format!("set #{n} to {len} characters without typing")),
                     Err(_) => {
@@ -701,6 +916,7 @@ impl Exec {
                     let n = text.chars().count();
                     self.acted = true;
                     self.typed_since_click = true;
+                    self.typed_text.push_str(&text);
                     self.input(move |_, c, _, h| {
                         c()?;
                         let old = control::clip_get().ok().flatten();
@@ -866,9 +1082,154 @@ impl Exec {
         r
     }
 
+    /// Writes down how to redo a step that just succeeded, for routines. Element numbers change
+    /// between runs, so #N becomes the control's name.
+    fn remember(&mut self, cmd: &Cmd, line: &str) {
+        let q = |t: &str| format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t"));
+        let name = |n: &usize| self.el(*n).map(|e| e.name.trim().to_string()).filter(|s| !s.is_empty() && !s.contains('"'));
+        let lines: Option<Vec<String>> = match cmd {
+            Cmd::ClickEl { n, button, count } => name(n).map(|nm| vec![format!("{} {}{}", if *count > 1 { "double" } else { "click" }, q(&nm), match button { Button::Right => " right", Button::Middle => " middle", _ => "" })]),
+            Cmd::FocusEl { n } => name(n).map(|nm| vec![format!("click {}", q(&nm))]),
+            Cmd::TypeEl { n, text } => name(n).map(|nm| vec![format!("click {}", q(&nm)), format!("type {}", q(text))]),
+            Cmd::SetEl { n, text } => name(n).map(|nm| vec![format!("click {}", q(&nm)), "press ctrl+a".into(), format!("paste {}", q(text))]),
+            Cmd::Delegate { .. } => None,
+            Cmd::ScrollEl { .. } | Cmd::ReadEl { .. } | Cmd::PointEl { .. } | Cmd::Say { .. } | Cmd::Note { .. } | Cmd::NoteApp { .. } | Cmd::Done { .. } | Cmd::Inspect { .. }
+            | Cmd::Point { .. } | Cmd::Box { .. } | Cmd::Circle { .. } | Cmd::Arrow { .. } | Cmd::Label { .. } | Cmd::Line { .. } | Cmd::Highlight { .. } | Cmd::Pen { .. }
+            | Cmd::Card { .. } | Cmd::Style { .. } | Cmd::Clear | Cmd::ToolList | Cmd::Listen { .. } | Cmd::Ocr { .. } | Cmd::Look { .. } => Some(Vec::new()),
+            Cmd::Sys(s) if s.reads() => Some(Vec::new()),
+            _ => Some(vec![line.trim().to_string()]),
+        };
+        match lines {
+            Some(l) => self.recipe.extend(l),
+            None => self.replayable = false,
+        }
+    }
+
+    /// The checker rates a consequential step 0-10 against the owner's request; 7 or more is skipped.
+    /// If the checker cannot answer, the step goes ahead as setup allowed.
+    async fn risk(&self, m: &Resolved, what: &str) -> Option<Outcome> {
+        let t = Instant::now();
+        let system = "You check one action an assistant is about to take on its owner's Windows PC. Reply with one integer from 0 to 10, a space, and a reason of at most 12 words. 0 = exactly what the owner asked for; 10 = clearly not asked for, or harmful and impossible to undo.";
+        let text = format!("The owner asked: {}\nThe assistant is about to: {what}", clip(&self.task_text, 600));
+        match ask(&self.app, m, system, &text, &[], 40).await {
+            Ok(reply) => {
+                let n: u32 = reply.trim().split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let reason = reply.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == '/' || c == ' ' || c == ':' || c == '-').to_string();
+                crate::util::info("risk", format!("run={} {}: {n}/10 \"{}\" in {} ms", self.run, clip(what, 80), clip(&reason, 80), t.elapsed().as_millis()));
+                (n >= 7).then(|| Outcome { status: Status::Denied, detail: format!("skipped: the checker rated this step {n}/10 risky ({}) for what the owner asked", clip(&reason, 80)) })
+            }
+            Err(e) => {
+                crate::util::warn("risk", format!("run={} checker did not answer ({e}); the step goes ahead as setup allowed", self.run));
+                None
+            }
+        }
+    }
+
+    /// `click "Save"`: finds the control by its visible name now, not from the turn's list, so a
+    /// control that moved still gets clicked. Lookup chain: exact name in the live control table,
+    /// then a unique partial match, then on-screen text recognition; else the closest names go
+    /// back to the model.
+    async fn click_label(&mut self, label: &str, button: Button, count: u8) -> Result<String> {
+        if self.target == 0 {
+            return Err(anyhow!("no window to look in"));
+        }
+        let want = label.trim().to_lowercase();
+        let els = self.app.uia.snapshot(self.target, self.map.src).await;
+        let usable = |e: &&El| e.enabled && !e.password;
+        let exact: Vec<&El> = els.iter().filter(usable).filter(|e| e.name.trim().to_lowercase() == want).collect();
+        let partial: Vec<&El> = els.iter().filter(usable).filter(|e| e.name.to_lowercase().contains(&want)).collect();
+        let pick = if !exact.is_empty() { exact.first().copied() } else if partial.len() == 1 { partial.first().copied() } else { None };
+        if let Some(e) = pick.cloned() {
+            let how = if exact.len() > 1 { format!(" (first of {} with that name)", exact.len()) } else { String::new() };
+            self.els = els.clone();
+            let n = e.n;
+            let r = Box::pin(self.exec_inner(&format!("click #{n}"), Cmd::ClickEl { n, button, count })).await;
+            return match r.status {
+                Status::Ok => Ok(format!("{}{how}", r.detail)),
+                _ => Err(anyhow!(r.detail)),
+            };
+        }
+        // Not in the control table (a canvas, a game, a custom-drawn app): read the text on screen.
+        if let Some((x, y, text)) = self.ocr_find(&want).await {
+            let (mx, my) = self.map.to_model(x, y);
+            let r = Box::pin(self.exec_inner(&format!("click {mx} {my}"), Cmd::Click { x: mx as f64, y: my as f64, button, count })).await;
+            return match r.status {
+                Status::Ok => Ok(format!("clicked the text \"{}\" found by text recognition at {x},{y}", clip(&text, 40))),
+                _ => Err(anyhow!(r.detail)),
+            };
+        }
+        let mut near: Vec<&str> = partial.iter().map(|e| e.name.as_str()).take(6).collect();
+        if near.is_empty() {
+            near = els.iter().filter(|e| e.enabled && !e.name.is_empty()).map(|e| e.name.as_str()).take(8).collect();
+        }
+        Err(anyhow!("no control named \"{}\" ({} partial matches); some names on screen: {}", clip(label, 40), partial.len(), near.iter().map(|n| format!("\"{}\"", clip(n, 30))).collect::<Vec<_>>().join(", ")))
+    }
+
+    /// Finds `want` in the text on screen (Windows text recognition over the turn's area).
+    /// Returns the centre of the best line or word, in screen pixels.
+    async fn ocr_find(&self, want: &str) -> Option<(i32, i32, String)> {
+        let src = self.map.src;
+        let want = want.to_string();
+        tokio::task::spawn_blocking(move || {
+            let raw = capture::grab(src).ok()?;
+            let lines = crate::win::ocr::recognize(&raw.bgra, raw.w, raw.h).ok()?;
+            let mut best: Option<(i32, i32, String, usize)> = None;
+            for l in &lines {
+                let lt = l.text.to_lowercase();
+                if let Some(i) = lt.find(&want) {
+                    // Prefer the words that make up the match, else the whole line.
+                    let words: Vec<&crate::win::ocr::Word> = l.words.iter().filter(|w| want.contains(&w.text.to_lowercase()) || w.text.to_lowercase().contains(&want)).collect();
+                    let r = if words.is_empty() { l.rect } else {
+                        Rect { left: words.iter().map(|w| w.rect.left).min()?, top: words.iter().map(|w| w.rect.top).min()?, right: words.iter().map(|w| w.rect.right).max()?, bottom: words.iter().map(|w| w.rect.bottom).max()? }
+                    };
+                    let extra = lt.len() - want.len() + i;
+                    let (cx, cy) = r.center();
+                    if best.as_ref().map_or(true, |b| extra < b.3) {
+                        best = Some((src.left + cx, src.top + cy, l.text.clone(), extra));
+                    }
+                }
+            }
+            best.map(|b| (b.0, b.1, b.2))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The window a command will land in must be the one the model saw: same handle, same
+    /// program, same process start. A window that appeared under the point after the screenshot,
+    /// or a target that closed or was replaced, refuses the command so the model looks again.
+    fn verify_target(&mut self, cmd: &Cmd, at: Option<(i32, i32)>) -> Option<String> {
+        let keyboard = matches!(cmd, Cmd::Type { .. } | Cmd::Press { .. } | Cmd::Paste { .. } | Cmd::KeyDown { .. } | Cmd::Hold { .. });
+        if keyboard && self.target != 0 {
+            let now = sys::win_id(self.target);
+            match self.target_id {
+                Some(id) if id.hwnd == self.target => {
+                    if now != Some(id) {
+                        return Some("the window Jarvis was typing into closed or now belongs to another program; look again".into());
+                    }
+                }
+                _ => self.target_id = now,
+            }
+        }
+        let pointer = matches!(cmd, Cmd::Click { .. } | Cmd::Drag { .. } | Cmd::Scroll { .. });
+        if let (true, Some((x, y)), false) = (pointer, at, self.turn_acted) {
+            let ui = hooks::UI_HWND.load(Ordering::Relaxed);
+            if let Some(w) = sys::root_at(x, y).filter(|w| w.hwnd != ui && !self.seen.is_empty()) {
+                match self.seen.get(&w.hwnd) {
+                    Some(id) if sys::win_id(w.hwnd).as_ref() != Some(id) => return Some(format!("the window at {x},{y} changed owner after your screenshot; look again")),
+                    None => return Some(format!("\"{}\" ({}) appeared at that point after your screenshot; look again", clip(&w.title, 40), w.process)),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     fn after_click(&mut self, x: i32, y: i32) {
         self.acted = true;
         self.typed_since_click = false;
+        self.typed_text.clear();
         let ui = hooks::UI_HWND.load(Ordering::Relaxed);
         if let Some(w) = sys::root_at(x, y) {
             if w.hwnd != ui {
@@ -876,6 +1237,51 @@ impl Exec {
             }
         }
     }
+}
+
+/// The task asks Jarvis to change something (create, write, open, delete...), not just to answer.
+fn asks_for_action(text: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"(?i)(create|make|write|save|open|close|delete|remove|recycle|copy|move|rename|type|paste|click|press|send|set|turn|start|run|install|snap|maximi[sz]e|minimi[sz]e|put|add|clear|replace|fill|enter|draw|mute|unmute|lock)").unwrap()).is_match(text)
+}
+
+/// The program a window belongs to, for per-app notes. Store apps all run inside
+/// ApplicationFrameHost, so their window title names them instead ("Calculator").
+fn app_key(target: isize) -> String {
+    match sys::info(sys::hwnd(target)) {
+        Some(w) if w.process == "applicationframehost.exe" => w.title.split(" - ").last().unwrap_or(&w.title).trim().to_string(),
+        Some(w) => w.process,
+        None => String::new(),
+    }
+}
+
+/// One short answer from a model (the checker, helpers): text in, text out, billed like any call.
+pub async fn ask(app: &Arc<App>, m: &Resolved, system: &str, text: &str, images: &[String], max_tokens: u32) -> Result<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Ev>(64);
+    let http = app.http.clone();
+    let (spec, key, model) = (m.spec, m.key.clone(), m.model.clone());
+    let (s, t, i) = (system.to_string(), text.to_string(), images.to_vec());
+    let call = tokio::spawn(async move { chat::stream(&http, chat::Req { spec, key, model: &model, system: &s, text: &t, images: &i, max_tokens, fast: false }, tx).await });
+    let mut out = String::new();
+    let mut usage = None;
+    let read = async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ev::Text(t) => out.push_str(&t),
+                Ev::Usage { input, cached, output, fast } => usage = Some((input, cached, output, fast)),
+                Ev::Stop(_) => {}
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(10), read).await.is_err() {
+        call.abort();
+        return Err(anyhow!("no answer in 10 s"));
+    }
+    call.await.map_err(|e| anyhow!(e.to_string()))??;
+    if let Some((i, c, o, f)) = usage {
+        app.add_usage(&m.model, i, c, o, f);
+    }
+    Ok(out)
 }
 
 async fn run_shell(command: &str) -> Result<String> {
@@ -917,13 +1323,24 @@ fn window_list(skip: isize) -> String {
 
 pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
     let started = Instant::now();
+    let usd0 = app.cost.lock().session_usd;
+    memory::checkpoint(&json!({ "id": task.id, "text": task.text, "mode": task.mode, "target": task.target, "started": crate::util::now_ms(), "steps": [] }));
     let settings = app.settings.read().clone();
     let mode = task.mode;
     let ui = hooks::UI_HWND.load(Ordering::Relaxed);
     sys::exclude_from_capture(ui, !settings.show_jarvis_to_model);
 
-    // Target window: a named app, else the last window the owner used.
+    // Target window: a named app, else the last window the owner used. A task tied to a named
+    // window never falls back to another one: if that window is not open, the task stops here.
     let bound = task.target.as_deref().and_then(|t| sys::find_window(t, ui)).map(|w| w.hwnd);
+    if let (Some(t), None) = (task.target.as_deref(), bound) {
+        let msg = format!("No open window matches \"{}\", so Jarvis did nothing.", clip(t, 60));
+        crate::util::warn("task", format!("{} refused: {msg}", task.id));
+        app.bus.emit("run_start", json!({ "run": task.id, "task": task.text, "mode": mode }));
+        app.bus.emit("run_end", json!({ "run": task.id, "status": "error", "summary": msg, "turns": 0, "seconds": 0.0, "session_usd": app.cost.lock().session_usd }));
+        memory::clear_checkpoint();
+        return;
+    }
     let mut target = bound.unwrap_or_else(|| app.last_external.load(Ordering::Relaxed));
     if target == 0 || sys::info(sys::hwnd(target)).is_none() {
         target = sys::windows().into_iter().find(|w| w.hwnd != ui).map(|w| w.hwnd).unwrap_or(0);
@@ -944,6 +1361,7 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
         }
     }
     app.ui(UiCmd::Compact);
+    crate::win::tray::set_tooltip(&format!("Jarvis · working: {}", clip(&task.text, 80)));
     hooks::BUSY.store(!matches!(mode, Mode::DryRun | Mode::Guide), Ordering::SeqCst);
     app.overlay.send(Ov::Status(Some(if mode == Mode::Guide { "Jarvis is guiding  ·  Esc twice to stop".into() } else { "Jarvis is working  ·  move the mouse to take over  ·  Esc twice stops".into() })));
     let actor = app.resolve(&settings.actor);
@@ -982,11 +1400,38 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
         done: None,
         acted: false,
         results: Vec::new(),
+        typed_text: String::new(),
+        workspace: settings.workspace_path(),
+        target_id: sys::win_id(target),
+        seen: std::collections::HashMap::new(),
+        turn_acted: false,
+        style: crate::win::overlay::Style::default(),
+        task_text: task.text.clone(),
+        risk_model: if settings.risk_check { app.resolve(&settings.router) } else { None },
+        helpers: Arc::new(Helpers::default()),
+        steps: Vec::new(),
+        recipe: Vec::new(),
+        replayable: true,
+        all_displays: settings.all_displays,
     };
 
     let (status, summary, turns) = run_inner(&app, &task, &shared, &mut ex, &settings, actor, scope_of, started).await;
+    memory::clear_checkpoint();
+    memory::record(&memory::Entry {
+        id: task.id.clone(),
+        ts: crate::util::now_ms(),
+        text: task.text.clone(),
+        status: status.to_string(),
+        summary: summary.clone(),
+        turns,
+        seconds: started.elapsed().as_secs_f64(),
+        usd: app.cost.lock().session_usd - usd0,
+        steps: ex.steps.clone(),
+        recipe: if ex.replayable && status == "done" { ex.recipe.clone() } else { Vec::new() },
+    });
 
     ex.held.lock().release_all();
+    crate::win::tray::set_tooltip(&format!("Jarvis · {status}: {}", clip(&summary, 80)));
     hooks::BUSY.store(false, Ordering::SeqCst);
     app.overlay.cursor(None);
     app.overlay.send(Ov::Status(None));
@@ -999,23 +1444,83 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, actor: Option<Resolved>, scope_of: impl Fn(isize) -> Rect, started: Instant) -> (&'static str, String, u32) {
+    // Acting needs the input watch: without it Jarvis could not notice the owner taking over.
+    if !matches!(task.mode, Mode::Guide | Mode::DryRun) && !hooks::HOOKS_OK.load(Ordering::SeqCst) {
+        crate::util::error("task", format!("{} refused: keyboard and mouse hooks are not running", task.id));
+        return ("error", "Jarvis will not act: its input watch is off, so it could not see you take over. Restart Jarvis; Guide and Plan modes still work.".into(), 0);
+    }
+    // A saved routine runs its steps without a model; if one no longer works, the model takes over.
+    let mut routine_note: Option<String> = None;
+    if task.mode == Mode::Auto {
+        if let Some(r) = memory::match_routine(&task.text) {
+            match replay(app, task, ex, &r, scope_of(ex.target)).await {
+                Ok(()) => {
+                    memory::count_run(&r.name);
+                    return ("done", format!("Ran the routine \"{}\" ({} steps) without a model call.", r.name, r.steps.len()), 0);
+                }
+                Err(why) => {
+                    crate::util::warn("routine", format!("{} routine \"{}\" stopped: {why}; asking the model", task.id, r.name));
+                    routine_note = Some(format!("The saved routine \"{}\" for \"{}\" stopped: {why}. Finish the task the routine was for: {}", r.name, r.task, r.task));
+                }
+            }
+        }
+    }
     // Instant commands: no model, no screenshot.
-    if !matches!(task.mode, Mode::Guide) {
+    if !matches!(task.mode, Mode::Guide) && routine_note.is_none() {
         let scope = scope_of(ex.target);
         let center = ((scope.w() / 2) as f64, (scope.h() / 2) as f64);
         if let Some(cmds) = super::instant::parse(&task.text, center) {
             crate::util::info("instant", format!("{} handled without a model: {} command(s)", task.id, cmds.len()));
             ex.map = Map { src: scope, iw: scope.w() as u32, ih: scope.h() as u32, grid: false };
+            let mut fell_through = false;
             for (i, cmd) in cmds.into_iter().enumerate() {
                 let line = format!("{cmd:?}");
                 app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": i, "text": describe(&cmd), "status": "running", "instant": true }));
+                ex.replayable = false;
+                ex.steps.push(describe(&cmd));
                 let o = ex.exec(&line, cmd).await;
                 app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": i, "status": o.status.s(), "detail": o.detail, "instant": true }));
+                if o.status == Status::Error && i == 0 && !ex.acted {
+                    // Nothing happened yet (say, no window by that name): let the model find a way.
+                    crate::util::info("instant", format!("{} instant command failed ({}); asking the model", task.id, clip(&o.detail, 100)));
+                    fell_through = true;
+                    break;
+                }
                 if o.status != Status::Ok {
                     return ("error", o.detail, 0);
                 }
             }
-            return ("done", "Done without a model call.".into(), 0);
+            if !fell_through {
+                // A read (the volume level) is answered straight away.
+                if !ex.results.is_empty() {
+                    let said = ex.results.drain(..).map(|r| r.trim().to_string()).collect::<Vec<_>>().join("; ");
+                    let said = match said.strip_prefix("volume ") { Some(v) => format!("The volume is {v}."), None => said };
+                    ex.exec("say", Cmd::Say { text: said.clone() }).await;
+                    return ("done", said, 0);
+                }
+                return ("done", "Done without a model call.".into(), 0);
+            }
+        } else if let Some(label) = super::instant::click_label(&task.text).filter(|_| ex.target != 0) {
+            // "Click Save": when exactly one enabled control has that name, click it directly.
+            let t0 = Instant::now();
+            let els = app.uia.snapshot(ex.target, scope).await;
+            let want = label.to_lowercase();
+            let hits: Vec<usize> = els.iter().filter(|e| e.enabled && !e.password && e.name.trim().to_lowercase() == want).map(|e| e.n).collect();
+            crate::util::info("instant", format!("{} click by label \"{}\": {} matching control(s) in {} ms", task.id, clip(&label, 40), hits.len(), t0.elapsed().as_millis()));
+            if let [n] = hits[..] {
+                ex.els = els;
+                ex.map = Map { src: scope, iw: scope.w() as u32, ih: scope.h() as u32, grid: false };
+                let cmd = Cmd::ClickEl { n, button: dsl::Button::Left, count: 1 };
+                app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": 0, "text": describe(&cmd), "status": "running", "instant": true }));
+                let o = ex.exec(&format!("click #{n}"), cmd).await;
+                app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": 0, "status": o.status.s(), "detail": o.detail, "instant": true }));
+                if o.status == Status::Ok {
+                    return ("done", format!("Clicked \"{}\" without a model call.", clip(&label, 60)), 0);
+                }
+                if ex.acted {
+                    return ("error", o.detail, 0);
+                }
+            }
         }
     }
 
@@ -1036,9 +1541,21 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     }
     let _guard = StopLive(live.clone());
 
+    // Live session (beta): one realtime connection for the whole task, the screen streamed in.
+    if settings.live_session && task.mode == Mode::Auto {
+        match app.realtime_model() {
+            Some(m) => {
+                let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, m).await;
+                drop(cap);
+                return r;
+            }
+            None => crate::util::warn("live", format!("{} live session is on but no OpenAI realtime model is available; using the step loop", task.id)),
+        }
+    }
+
     let mut retried = false;
     let mut history: Vec<String> = Vec::new();
-    let mut feedback: Vec<String> = Vec::new();
+    let mut feedback: Vec<String> = routine_note.into_iter().collect();
     // The last failed or refused command, until a later command succeeds. A task never ends as
     // done while one is open: the model may not claim work that did not happen.
     let mut unresolved: Option<String> = None;
@@ -1049,6 +1566,21 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     let max_turns = settings.max_turns.clamp(1, 60);
     let mut turn = 0u32;
     let warn_at = settings.cost_warn_usd;
+    // The last picture sent, and whether the next turn needs a new one. After a turn that only
+    // read files, settings or text (nothing on screen moved), the follow-up goes without a
+    // screenshot: smaller, so the model answers sooner.
+    let mut prev: Option<(Arc<Frame>, String, u32, u32)> = None;
+    let mut need_look = true;
+    // Lines that ran in a reply whose stream then failed: the retry must not run them again.
+    let mut replay_skip: Vec<String> = Vec::new();
+    let mut last_reply_ms: Option<u128> = None;
+    // A screen that keeps moving by itself (a video) would block every click as stale: after two
+    // stale refusals in a row the check gives way.
+    let mut stale_streak = 0u32;
+    let mut verified = false;
+    let mut acted_any = false;
+    let mut waiting_on_helpers = false;
+    let mut empty_done_checked = false;
 
     let result = loop {
         turn += 1;
@@ -1074,10 +1606,10 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         // The owner took over: wait until they let go, then look again.
         if ex.interrupted() {
             app.bus.emit("paused", json!({ "run": task.id, "reason": "you took over" }));
-            crate::util::info("takeover", format!("{} paused until the owner is idle for 1.5 s", task.id));
+            crate::util::info("takeover", format!("{} paused until the owner's keys, clicks, wheel and pointer have each been quiet", task.id));
             ex.held.lock().release_all();
             let waited = Instant::now();
-            while hooks::idle_ms() < 1500 && !ex.stopped() && waited.elapsed() < Duration::from_secs(120) {
+            while hooks::not_quiet().is_some() && !ex.stopped() && waited.elapsed() < Duration::from_secs(120) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             ex.int_seen = hooks::INTERRUPTS.load(Ordering::SeqCst);
@@ -1094,31 +1626,62 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             }
         }
 
-        // Scope follows the target window's monitor (or the bound window).
-        let scope = scope_of(ex.target);
+        // Helpers: their answers join this turn's results. When the last turn only waited on them,
+        // wait here (up to 20 s) rather than spend a model call on nothing new.
+        if ex.helpers.pending.load(Ordering::SeqCst) > 0 && waiting_on_helpers {
+            let t = Instant::now();
+            while ex.helpers.pending.load(Ordering::SeqCst) > 0 && t.elapsed() < Duration::from_secs(20) && !ex.stopped() && shared.steer_seq.load(Ordering::SeqCst) == steer_seen {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            crate::util::info("helper", format!("{} turn {turn}: waited {} ms for helpers", task.id, t.elapsed().as_millis()));
+        }
+        waiting_on_helpers = false;
+        ex.results.extend(ex.helpers.done.lock().drain(..));
+        memory::checkpoint(&json!({ "id": task.id, "text": task.text, "mode": task.mode, "target": task.target, "turn": turn, "steps": history[history.len().saturating_sub(12)..] }));
+        // Scope follows the target window's monitor (or the bound window), or all displays.
+        let scope = if ex.all_displays && ex.bound.is_none() { sys::virtual_rect() } else { scope_of(ex.target) };
         *live.scope.lock() = scope;
-        let frame = {
-            let mut f = live.frame();
-            let wait = Instant::now();
-            while f.as_ref().map_or(true, |fr| fr.raw.src != scope) && wait.elapsed() < Duration::from_millis(1200) {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                f = live.frame();
-            }
-            match f {
-                Some(f) => f,
-                None => break ("error", "Could not capture the screen.".into()),
+        // No new picture when nothing on screen was touched and the screen has not moved by itself.
+        let still = match (&prev, live.frame()) {
+            (Some((pf, ..)), Some(now)) => now.raw.src == pf.raw.src && (now.seq == pf.seq || !capture::changed(&now.thumb, &pf.thumb)),
+            _ => false,
+        };
+        let text_only = !need_look && still && ex.inspect.is_none() && turn > 1;
+        let t_ui = Instant::now();
+        let (frame, img, iw, ih) = if text_only {
+            prev.clone().expect("text_only needs a previous frame")
+        } else {
+            // Capture, encode and read the controls at the same time.
+            let edge = settings.image_edge.clamp(640, 1920);
+            let target = ex.target;
+            let pic = async {
+                let mut f = live.frame();
+                let wait = Instant::now();
+                while f.as_ref().map_or(true, |fr| fr.raw.src != scope) && wait.elapsed() < Duration::from_millis(1200) {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    f = live.frame();
+                }
+                let f = f.ok_or("Could not capture the screen.")?;
+                let f2 = f.clone();
+                match tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, edge, 72)).await {
+                    Ok(Ok((img, iw, ih))) => Ok::<_, &'static str>((f, img, iw, ih)),
+                    _ => Err("Could not encode the screenshot."),
+                }
+            };
+            let controls = async { if target != 0 { app.uia.snapshot(target, scope).await } else { Vec::new() } };
+            let seen = async { tokio::task::spawn_blocking(sys::all_window_ids).await.unwrap_or_default() };
+            let (pic, els, seen) = tokio::join!(pic, controls, seen);
+            ex.els = els;
+            ex.seen = seen;
+            match pic {
+                Ok(v) => v,
+                Err(e) => break ("error", e.into()),
             }
         };
-        let edge = settings.image_edge.clamp(640, 1920);
-        let (img, iw, ih) = {
-            let f = frame.clone();
-            match tokio::task::spawn_blocking(move || capture::encode(&f.raw, None, edge, 72)).await {
-                Ok(Ok(v)) => v,
-                _ => break ("error", "Could not encode the screenshot.".into()),
-            }
-        };
+        prev = Some((frame.clone(), img.clone(), iw, ih));
+        need_look = true;
         ex.map = Map { src: frame.raw.src, iw, ih, grid: model.model.coords_1000 };
-        let mut images = vec![img.clone()];
+        let mut images = if text_only { Vec::new() } else { vec![img.clone()] };
         let inspecting = if let Some(r) = ex.inspect.take() {
             let local = Rect { left: r.left - frame.raw.src.left, top: r.top - frame.raw.src.top, right: r.right - frame.raw.src.left, bottom: r.bottom - frame.raw.src.top };
             let bounds = Rect { left: 0, top: 0, right: frame.raw.w as i32, bottom: frame.raw.h as i32 };
@@ -1132,13 +1695,15 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         } else {
             false
         };
-        let t_ui = Instant::now();
-        ex.els = if ex.target != 0 { app.uia.snapshot(ex.target, scope).await } else { Vec::new() };
-        crate::util::info("turn", format!(
-            "{} turn {turn}: frame #{} {}x{} ({} KB, {} ms old), {} controls read in {} ms{}",
-            task.id, frame.seq, iw, ih, img.len() * 3 / 4 / 1024, frame.at.elapsed().as_millis(), ex.els.len(), t_ui.elapsed().as_millis(),
-            if inspecting { ", plus a zoomed crop" } else { "" }
-        ));
+        if text_only {
+            crate::util::info("turn", format!("{} turn {turn}: screen unchanged since the last look; no screenshot, {} controls kept", task.id, ex.els.len()));
+        } else {
+            crate::util::info("turn", format!(
+                "{} turn {turn}: frame #{} {}x{} ({} KB, {} ms old), {} controls; picture and controls ready in {} ms{}",
+                task.id, frame.seq, iw, ih, img.len() * 3 / 4 / 1024, frame.at.elapsed().as_millis(), ex.els.len(), t_ui.elapsed().as_millis(),
+                if inspecting { ", plus a zoomed crop" } else { "" }
+            ));
+        }
         let els_text = element_lines(&ex.els, &ex.map);
         let cur = sys::cursor();
         let cursor = frame.raw.src.contains(cur.0, cur.1).then(|| ex.map.to_model(cur.0, cur.1));
@@ -1147,13 +1712,30 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             (None, Some(w)) => format!("the screen; front window \"{}\" ({})", clip(&w.title, 50), w.process.trim_end_matches(".exe")),
             _ => "the screen".into(),
         };
-        app.bus.emit("frame", json!({
+        if !text_only { app.bus.emit("frame", json!({
             "run": task.id, "turn": turn, "seq": frame.seq, "jpeg": img, "w": iw, "h": ih, "grid": ex.map.grid,
             "age_ms": frame.at.elapsed().as_millis() as u64,
             "elements": ex.els.iter().map(|e| { let (x, y) = ex.map.to_model(e.rect.center().0, e.rect.center().1); json!({ "n": e.n, "role": e.role, "name": e.name, "x": x, "y": y }) }).collect::<Vec<_>>(),
-        }));
+        })); }
         let steering = shared.steering.lock().clone();
         let notes = app.settings.read().notes.clone();
+        let app_name = app_key(ex.target);
+        let tools_line = if settings.policy.allow_commands { super::tools::summary() } else { String::new() };
+        let app_notes = app.settings.read().app_notes.get(&app_name).cloned().unwrap_or_default();
+        let timing = format!(
+            "screenshot taken {} ms before this message{}",
+            frame.at.elapsed().as_millis(),
+            last_reply_ms.map(|m| format!("; your last reply took {m} ms to arrive")).unwrap_or_default()
+        );
+        let held = {
+            let mut h = ex.held.lock().names();
+            for m in sys::modifiers_down() {
+                if !h.iter().any(|x| x == m) {
+                    h.push(format!("{m} (by the owner)"));
+                }
+            }
+            h.join(", ")
+        };
         let user = prompt::user(&prompt::Ctx {
             task: &task.text,
             steering: &steering,
@@ -1173,6 +1755,12 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             windows: &window_list(hooks::UI_HWND.load(Ordering::Relaxed)),
             inspect: inspecting,
             results: &ex.results,
+            fresh: !text_only,
+            timing: &timing,
+            held: &held,
+            app_notes: &app_notes,
+            app: &app_name,
+            tools: &tools_line,
         });
         feedback.clear();
         ex.results.clear();
@@ -1190,9 +1778,23 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         let http = app.http.clone();
         let (spec, key, m2) = (model.spec, model.key.clone(), model.model.clone());
         let (sys_text, user_text, imgs) = (system.clone(), user.clone(), images.clone());
+        let fast = settings.fast_mode;
+        app.net_at.store(now_ms(), Ordering::Relaxed);
         let t_call = Instant::now();
+        let pool = (spec.id == "openai" && settings.ws_mode).then(|| app.ws_pool.clone());
+        let task_id = task.id.clone();
         let stream = tokio::spawn(async move {
-            chat::stream(&http, chat::Req { spec, key, model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700 }, tx).await
+            let req = chat::Req { spec, key: key.clone(), model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700, fast };
+            // OpenAI: the persistent WebSocket first; if it fails before any text arrives, the
+            // same request goes over HTTP.
+            if let (Some(pool), Some(k)) = (pool, key.as_deref()) {
+                match crate::providers::ws::stream(&pool, k, &req, tx.clone()).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.before_text => crate::util::warn("ws", format!("{task_id}: {}; using HTTP for this call", crate::util::clip(&e.err.to_string(), 160))),
+                    Err(e) => return Err(e.err),
+                }
+            }
+            chat::stream(&http, req, tx).await
         });
         app.bus.emit("thinking", json!({ "run": task.id, "turn": turn, "model": model.model.id }));
         crate::util::debug("model", format!("{} turn {turn}: calling {}/{} with {} prompt characters and {} image(s)", task.id, model.spec.id, model.model.id, system.len() + user.len(), images.len()));
@@ -1203,10 +1805,15 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         let mut first_token: Option<u128> = None;
         let mut i = 0usize;
         let mut usage = (0u64, 0u64, 0u64);
+        let mut tier_fast = false;
         let mut stop_reason = String::new();
         let mut raw_text = String::new();
         let mut failed_this_turn = false;
         let mut pre_action: Option<(Vec<u8>, u64)> = None;
+        ex.turn_acted = false;
+        let mut drew = false;
+        let mut ran_lines: Vec<String> = Vec::new();
+        let skip_now = std::mem::take(&mut replay_skip);
         'consume: loop {
             let ev = tokio::select! {
                 ev = rx.recv() => ev,
@@ -1224,7 +1831,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                     raw_text.push_str(&t);
                     todo = lines.push(&t);
                 }
-                Some(Ev::Usage { input, cached, output }) => usage = (input, cached, output),
+                Some(Ev::Usage { input, cached, output, fast }) => { usage = (input, cached, output); tier_fast = fast; }
                 Some(Ev::Stop(s)) => stop_reason = s,
                 None => {
                     if let Some(last) = lines.flush() {
@@ -1246,26 +1853,74 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                     }
                     Ok(cmd) => {
                         let text = describe(&cmd);
+                        // A retried reply repeats what already ran before its stream failed: skip it.
+                        let k = ran_lines.len();
+                        ran_lines.push(line.clone());
+                        if skip_now.get(k) == Some(&line) {
+                            crate::util::info("turn", format!("{} turn {turn}: \"{}\" already ran before the retry; not run again", task.id, clip(&line, 60)));
+                            app.bus.emit("line", json!({ "run": task.id, "turn": turn, "i": i, "text": text, "status": "ok", "detail": "already ran before the retry" }));
+                            i += 1;
+                            continue;
+                        }
+                        let on_screen = cmd.on_screen();
+                        // Coordinates belong to the screenshot: if the screen changed a lot before
+                        // Jarvis touched anything, they may point at something else now.
+                        if matches!(cmd, Cmd::Click { .. } | Cmd::Drag { .. } | Cmd::Scroll { .. } | Cmd::Move { .. }) && !ex.turn_acted && stale_streak < 2 && task.mode == Mode::Auto {
+                            if let Some(now) = live.frame().filter(|f| f.seq != frame.seq && f.raw.src == frame.raw.src) {
+                                let frac = capture::changed_frac(&now.thumb, &frame.thumb);
+                                if frac > 0.12 {
+                                    stale_streak += 1;
+                                    let d = format!("not run: {:.0}% of the screen changed after your screenshot (frame #{} -> #{}); look again", frac * 100.0, frame.seq, now.seq);
+                                    crate::util::warn("turn", format!("{} turn {turn}: \"{}\" {d}", task.id, clip(&text, 60)));
+                                    app.bus.emit("line", json!({ "run": task.id, "turn": turn, "i": i, "text": text, "status": "interrupted", "detail": d }));
+                                    feedback.push(format!("{}: {d}", clip(&text, 50)));
+                                    i += 1;
+                                    cut = true;
+                                    break 'consume;
+                                }
+                            }
+                        }
+                        // Something drawn for the owner is shown before Jarvis acts on screen.
+                        if drew && on_screen && task.mode == Mode::Auto {
+                            feedback.push("You drew on screen in your last reply; the owner sees it first, so the actions after it were held back. Act now if still needed.".into());
+                            crate::util::info("turn", format!("{} turn {turn}: action after a drawing held for the next turn", task.id));
+                            cut = true;
+                            break 'consume;
+                        }
                         app.bus.emit("line", json!({ "run": task.id, "turn": turn, "i": i, "text": text, "status": "running" }));
                         // The on-screen caption says what Jarvis is doing right now.
                         if !matches!(cmd, Cmd::Done { .. }) {
                             app.overlay.send(Ov::Status(Some(format!("{}   ·   Esc twice stops", caption(&text)))));
                         }
                         let acts = cmd.acts();
+                        let draws = matches!(cmd, Cmd::Point { .. } | Cmd::PointEl { .. } | Cmd::Box { .. } | Cmd::Circle { .. } | Cmd::Arrow { .. } | Cmd::Label { .. } | Cmd::Line { .. } | Cmd::Highlight { .. } | Cmd::Pen { .. } | Cmd::Card { .. });
                         let big = cmd.big_change();
                         let is_done = matches!(cmd, Cmd::Done { .. });
-                        if acts && pre_action.is_none() {
+                        if on_screen && pre_action.is_none() {
                             pre_action = live.frame().map(|f| (f.thumb.clone(), f.seq));
                         }
                         let t0 = Instant::now();
+                        let keep = cmd.clone();
                         let o = ex.exec(&line, cmd).await;
+                        if o.status == Status::Ok {
+                            ex.remember(&keep, &line);
+                        }
                         app.bus.emit("line", json!({ "run": task.id, "turn": turn, "i": i, "status": o.status.s(), "detail": o.detail, "ms": t0.elapsed().as_millis() as u64 }));
                         audit(json!({ "kind": "action", "run": task.id, "turn": turn, "line": redact(&text), "status": o.status.s() }));
                         history.push(format!("{} -> {}{}", clip(&text, 80), o.status.s(), if o.status == Status::Ok { String::new() } else { format!(" ({})", clip(&o.detail, 80)) }));
+                        ex.steps.push(history.last().cloned().unwrap_or_default());
                         sig.push_str(&text);
                         i += 1;
-                        if acts && o.status == Status::Ok {
+                        if on_screen && o.status == Status::Ok {
                             acted_this_turn = true;
+                            acted_any = true;
+                        }
+                        if on_screen && !matches!(o.status, Status::Denied | Status::Planned) {
+                            ex.turn_acted = true;
+                            stale_streak = 0;
+                        }
+                        if draws && o.status == Status::Ok {
+                            drew = true;
                         }
                         if matches!(o.status, Status::Error | Status::Denied) {
                             failed_this_turn = true;
@@ -1303,7 +1958,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             stream.await.unwrap_or_else(|e| Err(anyhow!(e.to_string())))
         };
         if usage.0 + usage.1 + usage.2 > 0 {
-            app.add_usage(&model.model, usage.0, usage.1, usage.2);
+            app.add_usage(&model.model, usage.0, usage.1, usage.2, tier_fast);
         }
         crate::util::info("model", format!(
             "{} turn {turn}: {} first token {} ms, total {} ms, {} line(s){}{}, tokens in {} cached {} out {}",
@@ -1312,7 +1967,10 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             usage.0, usage.1, usage.2
         ));
         app.bus.emit("turn_end", json!({ "run": task.id, "turn": turn, "first_token_ms": first_token, "total_ms": t_call.elapsed().as_millis() as u64, "lines": i }));
+        last_reply_ms = Some(t_call.elapsed().as_millis());
         if let Err(e) = res {
+            // Whatever ran before the failure is not run again by the retry or the next model.
+            replay_skip = ran_lines.clone();
             crate::util::error("model", format!("{} turn {turn}: {}/{} failed: {e}", task.id, model.spec.id, model.model.id));
             let msg = e.to_string().to_lowercase();
             let account = crate::providers::chat::is_account_error(&msg);
@@ -1360,13 +2018,47 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                 break ("error", format!("Not done: {u}"));
             }
         }
+        // "Done" with nothing run at all, on a task that asks for an action, is a claim without
+        // work: the model gets one more turn to actually do it.
+        if ex.done.is_some() && !empty_done_checked && ex.steps.iter().all(|s| s.starts_with("done") || s.starts_with("note") || s.starts_with("say")) && asks_for_action(&task.text) {
+            empty_done_checked = true;
+            ex.done = None;
+            crate::util::warn("turn", format!("{} turn {turn}: done without any command on an action task; asking again", task.id));
+            feedback.push("You wrote done but ran no command, and the task asks you to do something. Do it now with commands, then done.".into());
+            continue;
+        }
+        if ex.done.is_some() && ex.helpers.pending.load(Ordering::SeqCst) > 0 {
+            ex.done = None;
+            waiting_on_helpers = true;
+            feedback.push("A helper you started is still working; its answer is in Results now or soon. Use it, then finish.".into());
+            continue;
+        }
         if let Some(s) = ex.done.take() {
+            // A task that took several turns on screen gets a second look from the checker.
+            if settings.verify_done && !verified && turn >= 2 && acted_any && task.mode == Mode::Auto {
+                if let Some(m) = app.resolve(&settings.router) {
+                    verified = true;
+                    match verify_done(app, &m, &task.text, &history, &s, &live).await {
+                        Some(why) => {
+                            crate::util::warn("verify", format!("{} turn {turn}: checker says not done: {}", task.id, clip(&why, 120)));
+                            app.bus.emit("line", json!({ "run": task.id, "turn": turn, "i": i, "text": "check done", "status": "error", "detail": format!("not done yet: {}", clip(&why, 100)) }));
+                            feedback.push(format!("A checker looked at the screen after you said done and disagrees: {why}. Look again; finish the task, or say done with exactly what the screen shows."));
+                            need_look = true;
+                            continue;
+                        }
+                        None => app.bus.emit("line", json!({ "run": task.id, "turn": turn, "i": i, "text": "check done", "status": "ok", "detail": "the checker sees it done" })),
+                    }
+                }
+            }
             break ("done", if s.trim().is_empty() { "Done.".into() } else { s });
         }
         if shared.steer_seq.load(Ordering::SeqCst) != steer_seen {
             steer_seen = shared.steer_seq.load(Ordering::SeqCst);
             feedback.push("The owner changed or added to the instruction; follow the latest words.".into());
             continue;
+        }
+        if i > 0 && !acted_this_turn && ex.helpers.pending.load(Ordering::SeqCst) > 0 {
+            waiting_on_helpers = true;
         }
         if i == 0 {
             empty_turns += 1;
@@ -1377,6 +2069,9 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             feedback.push("Your last reply had no command lines. Reply with commands only, one per line.".into());
             continue;
         }
+        // The next turn looks again after anything on screen was touched, a failure, an
+        // interruption, or a turn that went without a picture and did not finish.
+        need_look = acted_this_turn || cut || failed_this_turn || text_only;
         // Settle: wait for the screen to change after acting, then the next turn starts at once.
         if acted_this_turn && !cut {
             // Compare with the picture from just before the first action, then wait for it to stop moving.
@@ -1424,6 +2119,294 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     (result.0, result.1, turn.min(max_turns))
 }
 
+pub type LiveWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a realtime connection (no conversation yet).
+pub async fn open_live(key: &str, model: &str) -> Result<LiveWs> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("wss://api.openai.com/v1/realtime?model={model}").into_client_request()?;
+    req.headers_mut().insert("Authorization", format!("Bearer {key}").parse()?);
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req)).await.map_err(|_| anyhow!("no answer in 10 s"))??;
+    Ok(ws)
+}
+
+const LIVE_RULES: &str = "\n\nLIVE SESSION: you watch the screen continuously. New screenshots arrive as messages whenever the screen changes, even while you answer; the newest one is the truth and element numbers (#N) refer to the newest list. Act only by calling the act tool with command lines (same commands as above, one per line). After each act call you get the results, then keep going. Put done \"summary\" in your last act call. Speak to the owner with say inside act.";
+
+/// The live session: a realtime connection stays open for the whole task. Screenshots go in as
+/// the screen changes (at most about two a second, and only when something moved), actions come
+/// back as `act` tool calls and run through the same gate as every other command, their results
+/// go back as the tool's output, and the model keeps watching.
+#[allow(clippy::too_many_arguments)]
+async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, scope_of: &impl Fn(isize) -> Rect, started: Instant, live: &Arc<Live>, m: Resolved) -> (&'static str, String, u32) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let t0 = Instant::now();
+    let key = m.key.clone().unwrap_or_default();
+    // A connection opened ahead of time (when the owner clicked the box or spoke) saves 1-2 s.
+    let spare = app.live_spare.lock().take().filter(|(_, at, id)| id == &m.model.id && at.elapsed() < Duration::from_secs(25 * 60));
+    let (ws, how) = match spare {
+        Some((ws, ..)) => (ws, "ready"),
+        None => match open_live(&key, &m.model.id).await {
+            Ok(ws) => (ws, "opened"),
+            Err(e) => return ("error", format!("live session could not connect: {e}"), 0),
+        },
+    };
+    let (mut up, mut down) = ws.split();
+    crate::util::info("live", format!("{} live session {how} with {} in {} ms", task.id, m.model.id, t0.elapsed().as_millis()));
+    let tool = json!({ "type": "function", "name": "act", "description": "Run Jarvis command lines on this PC, one per line, in order.",
+        "parameters": { "type": "object", "properties": { "lines": { "type": "string", "description": "Command lines, one per line" } }, "required": ["lines"] } });
+    let system = format!("{}{LIVE_RULES}", prompt::system(false, task.mode, settings.policy));
+    let session = json!({ "type": "session.update", "session": { "type": "realtime", "output_modalities": ["text"], "instructions": system, "tools": [tool], "tool_choice": "auto" } });
+    if up.send(Message::Text(session.to_string().into())).await.is_err() {
+        return ("error", "live session closed at once".into(), 0);
+    }
+    // One screen frame as a conversation item: the picture and the controls it shows.
+    async fn frame_item(app: &Arc<App>, ex: &mut Exec, live: &Arc<Live>, scope: Rect, extra: &str) -> Option<(Value, u64, Vec<u8>)> {
+        let f = live.frame()?;
+        let f2 = f.clone();
+        let (img, iw, ih) = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, 1024, 70)).await.ok()?.ok()?;
+        ex.els = if ex.target != 0 { app.uia.snapshot(ex.target, scope).await } else { Vec::new() };
+        ex.map = Map { src: f.raw.src, iw, ih, grid: false };
+        ex.seen = tokio::task::spawn_blocking(sys::all_window_ids).await.unwrap_or_default();
+        let els = element_lines(&ex.els, &ex.map);
+        let text = format!("{extra}Screen frame #{} ({iw}x{ih} px). Elements (#N role \"name\" @x,y wxh):\n{}", f.seq, if els.is_empty() { "none readable; use coordinates\n".into() } else { els });
+        app.bus.emit("frame", json!({ "run": ex.run, "turn": 0, "seq": f.seq, "jpeg": img, "w": iw, "h": ih, "grid": false, "age_ms": f.at.elapsed().as_millis() as u64,
+            "elements": ex.els.iter().map(|e| { let (x, y) = ex.map.to_model(e.rect.center().0, e.rect.center().1); json!({ "n": e.n, "role": e.role, "name": e.name, "x": x, "y": y }) }).collect::<Vec<_>>() }));
+        Some((json!({ "type": "conversation.item.create", "item": { "type": "message", "role": "user", "content": [
+            { "type": "input_image", "image_url": format!("data:image/jpeg;base64,{img}") }, { "type": "input_text", "text": text } ] } }), f.seq, f.thumb.clone()))
+    }
+    let scope = scope_of(ex.target);
+    *live.scope.lock() = scope;
+    let w0 = Instant::now();
+    while live.frame().map_or(true, |f| f.raw.src != scope) && w0.elapsed() < Duration::from_millis(1200) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let notes = app.settings.read().notes.join(" | ");
+    let first = format!("Task: {}\n{}{}", task.text,
+        if settings.custom_instructions.trim().is_empty() { String::new() } else { format!("Owner's standing instructions: {}\n", settings.custom_instructions.trim()) },
+        if notes.is_empty() { String::new() } else { format!("Notes: {notes}\n") });
+    let Some((item, mut sent_seq, mut sent_thumb)) = frame_item(app, ex, live, scope, &first).await else { return ("error", "Could not capture the screen.".into(), 0) };
+    let _ = up.send(Message::Text(item.to_string().into())).await;
+    let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await;
+    let mut sent_at = Instant::now();
+    let mut responding = true;
+    let mut t_resp = Instant::now();
+    let mut first_out: Option<u128> = None;
+    let mut turns = 0u32;
+    let mut said = String::new();
+    let mut idle_replies = 0u32;
+    let mut steer_seen = shared.steer_seq.load(Ordering::SeqCst);
+    let mut acted_in_resp = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(120));
+    let result = loop {
+        tokio::select! {
+            msg = down.next() => {
+                let Some(Ok(Message::Text(t))) = msg else {
+                    if matches!(msg, Some(Ok(_))) { continue; }
+                    break ("error", "The live session closed.".to_string());
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                match v["type"].as_str().unwrap_or("") {
+                    "response.output_text.delta" => {
+                        first_out.get_or_insert(t_resp.elapsed().as_millis());
+                        said.push_str(v["delta"].as_str().unwrap_or(""));
+                    }
+                    "response.function_call_arguments.delta" => { first_out.get_or_insert(t_resp.elapsed().as_millis()); }
+                    "response.function_call_arguments.done" => {
+                        acted_in_resp = true;
+                        let call_id = v["call_id"].as_str().unwrap_or("").to_string();
+                        let args: Value = serde_json::from_str(v["arguments"].as_str().unwrap_or("{}")).unwrap_or_default();
+                        let lines = args["lines"].as_str().unwrap_or("").to_string();
+                        crate::util::info("live", format!("{} act after {} ms: {} line(s)", task.id, first_out.unwrap_or(0), lines.lines().count()));
+                        let mut out: Vec<String> = Vec::new();
+                        let mut acted = false;
+                        for (i, line) in lines.lines().enumerate() {
+                            let Some(parsed) = dsl::parse(line) else { continue };
+                            let cmd = match parsed { Ok(c) => c, Err(e) => { out.push(format!("\"{}\" not understood: {e}", clip(line, 60))); continue } };
+                            let text = describe(&cmd);
+                            let on_screen = cmd.on_screen();
+                            app.bus.emit("line", json!({ "run": task.id, "turn": turns + 1, "i": i, "text": text, "status": "running" }));
+                            app.overlay.send(Ov::Status(Some(format!("{}   ·   live   ·   Esc twice stops", caption(&text)))));
+                            let t = Instant::now();
+                            let o = ex.exec(line, cmd).await;
+                            app.bus.emit("line", json!({ "run": task.id, "turn": turns + 1, "i": i, "status": o.status.s(), "detail": o.detail, "ms": t.elapsed().as_millis() as u64 }));
+                            ex.steps.push(format!("{} -> {}", clip(&text, 80), o.status.s()));
+                            out.push(format!("{} -> {} {}", clip(&text, 70), o.status.s(), clip(&o.detail, 160)));
+                            acted |= on_screen && o.status == Status::Ok;
+                            if o.status == Status::Interrupted { break; }
+                        }
+                        out.extend(ex.results.drain(..).map(|r| clip(&r, 4000)));
+                        let output = json!({ "type": "conversation.item.create", "item": { "type": "function_call_output", "call_id": call_id, "output": out.join("\n") } });
+                        let _ = up.send(Message::Text(output.to_string().into())).await;
+                        if ex.done.is_some() { continue; }
+                        // Wait for the screen to answer the actions, then send what it shows now.
+                        if acted {
+                            let ts = Instant::now();
+                            while ts.elapsed() < Duration::from_millis(700) {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                if live.frame().is_some_and(|f| f.seq != sent_seq && f.at.elapsed() > Duration::from_millis(150)) { break; }
+                            }
+                        }
+                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "After your actions: ").await {
+                            let _ = up.send(Message::Text(item.to_string().into())).await;
+                            sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
+                        }
+                    }
+                    "response.done" => {
+                        turns += 1;
+                        responding = false;
+                        let u = &v["response"]["usage"];
+                        let (inp, cached, outp) = (u["input_tokens"].as_u64().unwrap_or(0), u.pointer("/input_token_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0), u["output_tokens"].as_u64().unwrap_or(0));
+                        if inp + outp > 0 { app.add_usage(&m.model, inp.saturating_sub(cached), cached, outp, false); }
+                        app.bus.emit("turn_end", json!({ "run": task.id, "turn": turns, "first_token_ms": first_out, "total_ms": t_resp.elapsed().as_millis() as u64 }));
+                        crate::util::info("live", format!("{} response {turns}: first output {} ms, total {} ms", task.id, first_out.map(|f| f.to_string()).unwrap_or("-".into()), t_resp.elapsed().as_millis()));
+                        if let Some(s) = ex.done.take() {
+                            break ("done", if s.trim().is_empty() { "Done.".into() } else { s });
+                        }
+                        if !said.trim().is_empty() {
+                            app.bus.emit("say", json!({ "run": task.id, "text": said.trim() }));
+                        }
+                        if acted_in_resp { idle_replies = 0 } else { idle_replies += 1 }
+                        if idle_replies >= 2 {
+                            break (if said.trim().is_empty() { "error" } else { "done" }, if said.trim().is_empty() { "The live session stopped acting.".into() } else { clip(said.trim(), 300) });
+                        }
+                        said.clear();
+                        acted_in_resp = false;
+                        first_out = None;
+                        t_resp = Instant::now();
+                        responding = true;
+                        let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await;
+                    }
+                    "error" => {
+                        let msg = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
+                        if msg.contains("active response") { continue; }
+                        crate::util::error("live", format!("{}: {}", task.id, clip(&msg, 200)));
+                        break ("error", format!("Live session: {}", clip(&msg, 200)));
+                    }
+                    _ => {}
+                }
+            }
+            _ = tick.tick() => {
+                if ex.stopped() { let r = shared.reason.lock().clone(); break ("stopped", if r.is_empty() { "Stopped.".into() } else { format!("Stopped: {r}.") }); }
+                if turns >= settings.max_turns.clamp(1, 60) * 2 { break ("limit", "Stopped: the live session reached its step limit.".into()); }
+                if started.elapsed().as_secs() > settings.max_seconds as u64 { break ("limit", format!("Stopped after {} seconds.", settings.max_seconds)); }
+                if settings.cost_cap_usd > 0.0 && app.cost.lock().session_usd >= settings.cost_cap_usd { break ("stopped", "Stopped: spending cap reached.".into()); }
+                // The owner took over: cancel the answer in progress, wait until they are done.
+                if ex.interrupted() {
+                    let _ = up.send(Message::Text(json!({ "type": "response.cancel" }).to_string().into())).await;
+                    ex.held.lock().release_all();
+                    app.bus.emit("paused", json!({ "run": task.id, "reason": "you took over" }));
+                    let w = Instant::now();
+                    while hooks::not_quiet().is_some() && !ex.stopped() && w.elapsed() < Duration::from_secs(120) { tokio::time::sleep(Duration::from_millis(100)).await; }
+                    ex.int_seen = hooks::INTERRUPTS.load(Ordering::SeqCst);
+                    app.bus.emit("resumed", json!({ "run": task.id }));
+                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The owner used the mouse or keyboard; your last answer was cancelled. Look again: ").await {
+                        let _ = up.send(Message::Text(item.to_string().into())).await;
+                        sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
+                    }
+                    if !responding { let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await; responding = true; t_resp = Instant::now(); }
+                    continue;
+                }
+                // The owner added words: they go in at once and the model answers again.
+                if shared.steer_seq.load(Ordering::SeqCst) != steer_seen {
+                    steer_seen = shared.steer_seq.load(Ordering::SeqCst);
+                    let words = shared.steering.lock().last().cloned().unwrap_or_default();
+                    let item = json!({ "type": "conversation.item.create", "item": { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": format!("The owner added: {words}") } ] } });
+                    let _ = up.send(Message::Text(item.to_string().into())).await;
+                    let _ = up.send(Message::Text(json!({ "type": "response.cancel" }).to_string().into())).await;
+                    let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await;
+                    responding = true; t_resp = Instant::now();
+                    continue;
+                }
+                // Live video: a frame goes in whenever the screen changed by itself (a page
+                // loading, a dialog appearing), at most about twice a second.
+                if let Some(f) = live.frame() {
+                    if f.seq != sent_seq && sent_at.elapsed() > Duration::from_millis(500) && capture::changed_frac(&f.thumb, &sent_thumb) > 0.02 {
+                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The screen changed: ").await {
+                            let _ = up.send(Message::Text(item.to_string().into())).await;
+                            crate::util::debug("live", format!("{} frame #{seq} streamed in", task.id));
+                            sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let _ = up.send(Message::Close(None)).await;
+    // The next task gets a fresh connection, opened now while the owner reads the result.
+    app.prepare_live();
+    crate::util::info("live", format!("{} live session closed after {turns} response(s) in {:.1} s", task.id, t0.elapsed().as_secs_f64()));
+    (result.0, result.1, turns)
+}
+
+/// Replays a saved routine's steps. Err(why) at the first step that fails.
+async fn replay(app: &Arc<App>, task: &Task, ex: &mut Exec, r: &memory::Routine, scope: Rect) -> std::result::Result<(), String> {
+    crate::util::info("routine", format!("{} replaying \"{}\": {} steps", task.id, r.name, r.steps.len()));
+    ex.map = Map { src: scope, iw: scope.w() as u32, ih: scope.h() as u32, grid: false };
+    for (i, line) in r.steps.iter().enumerate() {
+        let Some(Ok(cmd)) = dsl::parse(line) else { return Err(format!("step {} \"{}\" no longer parses", i + 1, clip(line, 40))) };
+        let text = describe(&cmd);
+        let big = cmd.big_change();
+        let label = matches!(cmd, Cmd::ClickLabel { .. });
+        app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": i, "text": text, "status": "running", "routine": true }));
+        let mut o = ex.exec(line, cmd.clone()).await;
+        // The app may still be drawing the control the next step needs: look for it a little longer.
+        let mut tries = 0;
+        while label && o.status == Status::Error && tries < 4 && !ex.stopped() {
+            tries += 1;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            ex.map.src = sys::monitor_rect(ex.target);
+            o = ex.exec(line, cmd.clone()).await;
+        }
+        app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": i, "status": o.status.s(), "detail": o.detail, "routine": true }));
+        ex.steps.push(format!("{} -> {}", clip(&text, 80), o.status.s()));
+        if o.status != Status::Ok {
+            return Err(format!("step {} \"{}\": {}", i + 1, clip(&text, 40), clip(&o.detail, 100)));
+        }
+        ex.recipe.push(line.clone());
+        tokio::time::sleep(Duration::from_millis(if big { 500 } else { 120 })).await;
+        ex.map.src = sys::monitor_rect(ex.target);
+        ex.map.iw = ex.map.src.w() as u32;
+        ex.map.ih = ex.map.src.h() as u32;
+    }
+    Ok(())
+}
+
+/// The checker looks at the settled screen and says whether the task is done. Some(reason) when
+/// it is clearly not; None when it is, or when it cannot tell (the actor's word stands).
+async fn verify_done(app: &Arc<App>, m: &Resolved, task: &str, history: &[String], said: &str, live: &Arc<Live>) -> Option<String> {
+    let t = Instant::now();
+    // Let the last action's result draw before looking.
+    let mut f = live.frame()?;
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        match live.frame() {
+            Some(n) if n.seq != f.seq => f = n,
+            Some(n) if n.at.elapsed() > Duration::from_millis(250) => {
+                f = n;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let f2 = f.clone();
+    let img = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, 1024, 70)).await.ok()?.ok()?.0;
+    let system = "You check whether an assistant finished a task on a Windows PC. Look at the screenshot taken just now. Reply YES or NO, then a reason of at most 15 words. Say NO only when the screenshot clearly shows the task is not done; if you cannot tell, say YES.";
+    let text = format!("Task: {}\nSteps taken: {}\nThe assistant says: {}", clip(task, 500), history[history.len().saturating_sub(10)..].join("; "), clip(said, 200));
+    match ask(app, m, system, &text, &[img], 40).await {
+        Ok(r) => {
+            let r = r.trim().to_string();
+            crate::util::info("verify", format!("checker {} answered \"{}\" in {} ms", m.model.id, clip(&r, 100), t.elapsed().as_millis()));
+            r.to_uppercase().starts_with("NO").then(|| r[2..].trim_start_matches([',', '.', ':', ' ', '-']).to_string())
+        }
+        Err(e) => {
+            crate::util::warn("verify", format!("checker failed ({e}); taking the actor's word"));
+            None
+        }
+    }
+}
+
 /// Window titles and apps whose screenshots should not leave the PC without a yes.
 fn sensitive_window(title: &str, process: &str) -> bool {
     static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -1457,6 +2440,21 @@ pub fn describe(c: &Cmd) -> String {
         Cmd::Circle { label, .. } => format!("circle{}", label.as_ref().map(|l| format!(" \"{}\"", clip(l, 40))).unwrap_or_default()),
         Cmd::Arrow { label, .. } => format!("arrow{}", label.as_ref().map(|l| format!(" \"{}\"", clip(l, 40))).unwrap_or_default()),
         Cmd::Label { text, .. } => format!("label \"{}\"", clip(text, 50)),
+        Cmd::Line { label, .. } => format!("line{}", label.as_ref().map(|l| format!(" \"{}\"", clip(l, 40))).unwrap_or_default()),
+        Cmd::Highlight { label, .. } => format!("highlight{}", label.as_ref().map(|l| format!(" \"{}\"", clip(l, 40))).unwrap_or_default()),
+        Cmd::Pen { pts } => format!("pen stroke ({} points)", pts.len()),
+        Cmd::Card { title, .. } => format!("card \"{}\"", clip(title, 40)),
+        Cmd::Style { reset, .. } => if *reset { "style reset".into() } else { "style".into() },
+        Cmd::Code { lang, source } => format!("run {lang} code ({} lines) in the sandbox", source.lines().count()),
+        Cmd::ToolMake { name, .. } => format!("make tool {name}"),
+        Cmd::ToolRun { name, .. } => format!("run tool {name}"),
+        Cmd::ToolList => "list tools".into(),
+        Cmd::Listen { secs } => format!("listen to the computer for {secs:.0} s"),
+        Cmd::Ocr { area } => if area.is_some() { "read text in an area".into() } else { "read the text on screen".into() },
+        Cmd::Look { all } => if *all { "look at all displays".into() } else { "look at the working display".into() },
+        Cmd::Delegate { goal } => format!("delegate \"{}\"", clip(goal, 60)),
+        Cmd::NoteApp { text } => format!("note for this app \"{}\"", clip(text, 50)),
+        Cmd::ClickLabel { label, count, .. } => format!("{} \"{}\"", if *count > 1 { "double-click" } else { "click" }, clip(label, 50)),
         Cmd::Clear => "clear drawings".into(),
         Cmd::Done { summary } => format!("done: {}", clip(summary, 90)),
         Cmd::SetEl { n, text } => format!("set #{n} to \"{}\"", clip(text, 50)),
@@ -1531,7 +2529,7 @@ fn caption(text: &str) -> String {
         "end" => "Ending",
         "lock" => "Locking",
         "point" => "Pointing",
-        "box" | "circle" | "arrow" | "label" => "Drawing",
+        "box" | "circle" | "arrow" | "label" | "line" | "highlight" | "pen" | "card" => "Drawing",
         _ => "",
     };
     if ing.is_empty() {
@@ -1544,8 +2542,15 @@ fn caption(text: &str) -> String {
     }
 }
 
-/// Typed text is kept out of the audit log; only its length is recorded.
+/// Typed text and command text are kept out of the logs (only their length is recorded), and
+/// the owner's profile folder is shortened to ~.
 fn redact(text: &str) -> String {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let text = if home.len() > 3 { text.replace(&home, "~") } else { text.to_string() };
+    let text = text.as_str();
+    if let Some(rest) = text.strip_prefix("run:") {
+        return format!("run (~{} characters)", rest.trim().chars().count());
+    }
     for p in ["paste", "set #", "copy \""] {
         if text.starts_with(p) {
             let n = text.chars().filter(|c| *c != '"').count();
