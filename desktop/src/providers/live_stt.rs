@@ -33,7 +33,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
     let session = json!({ "type": "session.update", "session": { "type": "transcription", "audio": { "input": {
         "format": { "type": "audio/pcm", "rate": 24000 },
         "transcription": { "model": model },
-        "turn_detection": { "type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": 450 },
+        "turn_detection": { "type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": if app.settings.read().quick_endpoint { 300 } else { 450 } },
         "noise_reduction": { "type": "near_field" }
     }}}});
     up.send(Message::Text(session.to_string().into())).await?;

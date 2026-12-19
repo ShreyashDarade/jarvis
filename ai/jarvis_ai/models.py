@@ -26,6 +26,10 @@ CACHE_SECONDS = 600
 VOICE_PREF = ("gpt-realtime-2.1", "gpt-realtime-2", "gpt-realtime")
 BACKEND_PREF = ("gpt-5.5", "gpt-5.4", "gpt-5.2", "gpt-5.1", "gpt-4.1", "gpt-4o")
 CODE_PREF = ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-sol", "gpt-5.5", "gpt-5.4")
+# The checker is the cheapest model that can also read a picture: the nano tier of the newest generation the key
+# lists, then the mini tier. The provider's list says nothing about price or vision, so these are name preferences
+# applied to what the provider actually returned.
+CHECKER_PREF = ("gpt-5.4-nano", "gpt-5-nano", "gpt-4.1-nano", "gpt-5.4-mini", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini")
 TRANSCRIBE_PREF = ("gpt-4o-mini-transcribe", "gpt-4o-transcribe", "gpt-transcribe", "whisper-1")
 
 _NOT_CHAT = ("audio", "realtime", "tts", "transcribe", "search", "image", "embedding", "moderation", "instruct", "live",
@@ -155,6 +159,18 @@ class ModelCatalog:
         return await self._fetch("gemini", GEMINI_URL, {"x-goog-api-key": self._keys["gemini"]}, extract)
 
 
+def pick_checker(chat_ids: list[str]) -> str:
+    """The cheapest vision-capable chat model on the list: a preferred nano/mini release, else any 'nano', else any
+    'mini', else nothing (the caller falls back to the agent model)."""
+    if (hit := pick(chat_ids, CHECKER_PREF)):
+        return hit
+    for tier in ("nano", "mini"):
+        tiers = sorted((i for i in chat_ids if tier in i.lower()), key=lambda i: (_version_key(i), -len(i)), reverse=True)
+        if tiers:
+            return tiers[0]
+    return ""
+
+
 @dataclass(frozen=True)
 class Choice:
     voice: str
@@ -162,6 +178,7 @@ class Choice:
     code: str
     transcribe: str
     problems: tuple[str, ...] = ()
+    checker: str = ""
 
 
 def resolve(cat: Catalog, saved: dict[str, str], env: dict[str, str]) -> Choice:
@@ -179,5 +196,6 @@ def resolve(cat: Catalog, saved: dict[str, str], env: dict[str, str]) -> Choice:
     voice = one("voice", cat.voice, pick_voice(cat.voice))
     backend = one("backend", cat.chat, pick(cat.chat, BACKEND_PREF) or (cat.chat[0] if cat.chat else ""))
     code = one("code", cat.chat, pick(cat.chat, CODE_PREF) or backend)
+    checker = one("checker", cat.chat, pick_checker(cat.chat) or backend)
     transcribe = pick(cat.transcribe, TRANSCRIBE_PREF) or (cat.transcribe[0] if cat.transcribe else "")
-    return Choice(voice, backend, code, transcribe, tuple(problems))
+    return Choice(voice, backend, code, transcribe, tuple(problems), checker)

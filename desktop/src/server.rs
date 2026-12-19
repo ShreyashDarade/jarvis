@@ -199,6 +199,12 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
         if let Some(b) = v.get("all_displays").and_then(Value::as_bool) {
             s.all_displays = b;
         }
+        if let Some(b) = v.get("quick_endpoint").and_then(Value::as_bool) {
+            s.quick_endpoint = b;
+        }
+        if let Some(b) = v.get("ws_mode").and_then(Value::as_bool) {
+            s.ws_mode = b;
+        }
         if let Some(b) = v.get("live_session").and_then(Value::as_bool) {
             s.live_session = b;
         }

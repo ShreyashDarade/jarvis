@@ -67,20 +67,34 @@ Other agents can drive Jarvis over MCP: `Jarvis.exe --mcp` is a stdio server (to
 - `say "… {#N}"` reads a control's value after the actions run, so most tasks finish in one model call.
 - Thinking is off for the acting model. Fast mode (on by default) asks OpenAI for its low-latency tier
   at twice the token price; the meter charges that only when OpenAI confirms it.
+- OpenAI calls go over one persistent WebSocket (the Responses API's WebSocket mode), reused turn
+  after turn: the first word arrives in a median 0.67 s instead of 0.84 s over HTTP (same 24 tasks,
+  back to back). It falls back to HTTP for a call if the socket fails before any text.
 - A follow-up turn goes without a screenshot when nothing on screen changed.
 - Simple phrases, `click "Name"` with one match, and saved routines run with no model call.
 - Clicking into the text box or the microphone opens the provider connection ahead of the task; with
   live voice the task starts when you stop speaking, before the final transcript.
 
 Measured on the development PC with `gpt-6.1-terra`, 24 tasks in Calculator, a text box, a scratch
-folder and Windows settings, all checked afterwards (`bench/bench.py`, 19 December 2026):
+folder and Windows settings, every result checked afterwards (`bench/bench.py`, 19 December 2026):
 
-| | Standard | Fast mode |
-|---|---|---|
-| Typical task | 2.2 s | 1.5 s |
-| Read, then answer (two calls) | 3.2 s | 2.2 s |
-| No model call (instant, routine) | 0.3 s | 0.3 s |
-| All 24 tasks | $0.035 | $0.072 |
+| | Standard, HTTP | Fast mode, HTTP | **Fast mode + WebSocket (default)** |
+|---|---|---|---|
+| Typical task | 2.2 s | 1.6 s | **1.4 s** |
+| Tasks that call the model | 2.2 s | 1.8 s | **1.4 s** |
+| Read, then answer (two calls) | 3.2 s | 2.2 s | **1.8 s** |
+| No model call (instant, routine) | 0.3 s | 0.3 s | 0.3 s |
+| Model's first word (median) | – | 0.84 s | **0.67 s** |
+| Checked correct | 24/24 | 23/24 | **24/24** |
+
+Tried and measured, not made the default:
+- Sending only the control list (no screenshot): about 0.1 s sooner, but it risks wrong answers on
+  screens the list does not describe.
+- Ending speech after 0.3 s of silence instead of 0.45 s: the final words arrive 0.24 s after you stop
+  instead of 0.41 s, but a pause mid-sentence can split it. It is a setting ("Quick end of speech").
+- Windows' own speech recognition: 0.85 s for 3 s of audio and less accurate than the cloud
+  transcription (0.41 s); it stays the fallback for no key and "Only this PC".
+- OpenAI's semantic end-of-speech detection: 0.61 s, slower than the silence timer.
 
 **Live session (beta, Settings).** One realtime connection per task (`gpt-realtime-2.1`): the screen
 streams in as it changes and actions stream out, the closest a public API comes to a continuous
@@ -100,6 +114,10 @@ against $0.023. It stays off by default.
   - Ctrl+Alt+Del, Ctrl+Shift+Esc and Alt+Tab.
 - Before each command Jarvis checks the window it will land in is the one the model saw (handle,
   program and process start), and refuses coordinates when the screen changed after the screenshot.
+- A task tied to a named window (Work in, MCP, the API) stops with "no open window matches" when that
+  window is not open; it never falls back to another window.
+- "Done" with no command run, on a task that asks for an action, is not accepted: the model gets one
+  more turn to do it.
 - With a checker model, steps that send, delete, pay or run code are rated against your words; 7/10
   or more is skipped. After a multi-step task the checker looks at the screen before "done".
 - Optional limits: a workspace folder for file changes, and "Only this PC" (local models, Windows

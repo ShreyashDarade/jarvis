@@ -19,6 +19,12 @@ from .. import logsetup
 log = logsetup.get("policy")
 VERSION = 1
 
+# Preferences, not permissions: they never add a prompt and never widen what setup allowed.
+OPTION_DEFAULTS: dict[str, bool] = {
+    "risk_check": True,     # a small checker model rates consequential steps against the request
+    "keep_history": True,   # write finished requests to the history file
+}
+
 
 @dataclass(frozen=True)
 class Policy:
@@ -88,3 +94,26 @@ class SetupStore:
             self._data.setdefault("models", {})[role] = model
             self._save()
         log.info("model choice: %s=%s", role, model)
+
+    # ---- options (the settings toggles) ------------------------------------------------------------
+    def options(self) -> dict[str, bool]:
+        saved = self._data.get("options", {})
+        return {k: bool(saved.get(k, default)) for k, default in OPTION_DEFAULTS.items()}
+
+    def option(self, key: str) -> bool:
+        return self.options()[key]
+
+    def set_options(self, values: dict[str, Any]) -> dict[str, bool]:
+        """Saves the known toggles found in `values`; anything else is ignored."""
+        with self._lock:
+            saved = self._data.setdefault("options", {})
+            for key in OPTION_DEFAULTS:
+                if key in values:
+                    saved[key] = bool(values[key])
+            self._save()
+        log.info("options: %s", self.options())
+        return self.options()
+
+    @property
+    def directory(self) -> Path:
+        return self._dir

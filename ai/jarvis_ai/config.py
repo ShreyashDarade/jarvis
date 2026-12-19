@@ -41,6 +41,7 @@ class Settings:
     backend_model: str          # optional override; empty means "pick from the live model list"
     code_model: str             # optional override; empty means "pick from the live model list"
     voice_model: str            # optional override; empty means "pick from the live model list"
+    checker_model: str          # optional override for the small checker model
     voice: str
     workspace: Path
     audit_log: Path
@@ -62,6 +63,7 @@ class Settings:
             backend_model=env.get("JARVIS_BACKEND_MODEL", ""),
             code_model=env.get("JARVIS_CODE_MODEL", ""),
             voice_model=env.get("JARVIS_VOICE_MODEL", ""),
+            checker_model=env.get("JARVIS_CHECKER_MODEL", ""),
             voice=env.get("JARVIS_VOICE", "marin"),
             workspace=Path(env.get("JARVIS_WORKSPACE", ROOT / "workspace")),
             audit_log=Path(env.get("JARVIS_AUDIT_LOG", ROOT / "jarvis_audit.log")),

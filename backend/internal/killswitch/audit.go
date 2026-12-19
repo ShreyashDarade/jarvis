@@ -5,6 +5,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"jarvis/backend/internal/logx"
 )
 
 // FileAuditor appends JSON lines to the shared audit log.
@@ -25,5 +27,7 @@ func (a *FileAuditor) Record(kind string, data map[string]any) {
 	for k, v := range data {
 		line[k] = v
 	}
-	_ = json.NewEncoder(f).Encode(line)
+	if b, err := json.Marshal(line); err == nil {
+		_, _ = f.Write(append(logx.ScrubBytes(b), '\n'))
+	}
 }

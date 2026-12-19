@@ -25,6 +25,21 @@ export class Gateway {
   setup(policy) { this.send({ type: "setup", policy }); }
   setModels(choice) { this.send({ type: "set_models", ...choice }); }
   refreshModels() { this.send({ type: "refresh_models" }); }
+  setOptions(options) { this.send({ type: "set_options", ...options }); }
+  // requests, queue and stopping (these run on the agent model; the voice session is separate)
+  submit(text, queue = false) { this.send({ type: "submit", text, queue }); }
+  stopTask() { this.send({ type: "stop_task" }); }
+  queueClear() { this.send({ type: "queue_clear" }); }
+  // memory
+  history(q = "") { this.send({ type: "history", q }); }
+  routineSave(from, name) { this.send({ type: "routine_save", from, name }); }
+  routineRun(name, queue = false) { this.send({ type: "routine_run", name, queue }); }
+  routineDelete(name) { this.send({ type: "routine_delete", name }); }
+  notesDelete(app) { this.send({ type: "notes_delete", app }); }
+  toolDelete(name) { this.send({ type: "tool_delete", name }); }
+  memoryReset(expect) { this.send({ type: "memory_reset", expect }); }
+  resume() { this.send({ type: "resume" }); }
+  resumeDismiss() { this.send({ type: "resume_dismiss" }); }
   uiLog(event, target = "", detail = "") {
     const m = { type: "ui_log", event, target: String(target).slice(0, 80), detail: String(detail).slice(0, 120) };
     if (this.open) this.send(m); else if (this.queue.length < 100) this.queue.push(m);

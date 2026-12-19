@@ -12,10 +12,12 @@ class OpenAIResponsesClient:
         self._http = client or httpx.AsyncClient(timeout=timeout)
 
     async def create(self, model: str, instructions: str, input: list[dict[str, Any]],
-                     tools: list[dict[str, Any]]) -> dict[str, Any]:
+                     tools: list[dict[str, Any]], max_output_tokens: int | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"model": model, "instructions": instructions, "input": input, "store": False}
         if tools:
             body["tools"] = tools
+        if max_output_tokens:
+            body["max_output_tokens"] = max_output_tokens
         r = await self._http.post(URL, headers=self._headers, json=body)
         if r.status_code >= 400:
             raise RuntimeError(f"model error {r.status_code}: {r.text[:300]}")

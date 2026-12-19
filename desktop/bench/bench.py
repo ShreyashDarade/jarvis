@@ -74,14 +74,14 @@ T = [  # (name, text, target, check(summary) -> (ok, note))
  ("snap left", "snap the Jarvis Bench Pad window to the left half of the screen", "Jarvis Bench Pad",
   lambda s: ((r := rect("Jarvis Bench Pad")) is not None and r["l"] <= 0 and not r["zoomed"], str(rect("Jarvis Bench Pad")))),
  ("maximize", "maximize the Jarvis Bench Pad window", "Jarvis Bench Pad", lambda s: (bool((r := rect("Jarvis Bench Pad")) and r["zoomed"]), str(rect("Jarvis Bench Pad")))),
- ("mkdir", f"create a folder called archive inside {BENCH}", "jarvis-bench", lambda s: (os.path.isdir(B("archive")), "")),
- ("write file", f"write a file todo.txt in {BENCH} with three lines: buy milk, call bank, water plants", "jarvis-bench",
+ ("mkdir", f"create a folder called archive inside {BENCH}", None, lambda s: (os.path.isdir(B("archive")), "")),
+ ("write file", f"write a file todo.txt in {BENCH} with three lines: buy milk, call bank, water plants", None,
   lambda s: (os.path.isfile(B("todo.txt")) and all(w in open(B("todo.txt")).read() for w in ("buy milk", "call bank", "water plants")), open(B("todo.txt")).read()[:80] if os.path.isfile(B("todo.txt")) else "missing")),
- ("read csv", f"read {B('data.csv')} and tell me the total of the amount column", "jarvis-bench", lambda s: ("500" in s, "")),
- ("copy file", f"copy {B('todo.txt')} into the archive folder next to it", "jarvis-bench", lambda s: (os.path.isfile(B(r"archive\todo.txt")) and os.path.isfile(B("todo.txt")), "")),
- ("rename", f"rename {B('draft.txt')} to final.txt", "jarvis-bench", lambda s: (os.path.isfile(B("final.txt")) and not os.path.exists(B("draft.txt")), "")),
- ("delete", f"delete {B('old.log')}", "jarvis-bench", lambda s: (not os.path.exists(B("old.log")), "")),
- ("find", f"find all .txt files in {BENCH} and its subfolders and list them", "jarvis-bench",
+ ("read csv", f"read {B('data.csv')} and tell me the total of the amount column", None, lambda s: ("500" in s, "")),
+ ("copy file", f"copy {B('todo.txt')} into the archive folder next to it", None, lambda s: (os.path.isfile(B(r"archive\todo.txt")) and os.path.isfile(B("todo.txt")), "")),
+ ("rename", f"rename {B('draft.txt')} to final.txt", None, lambda s: (os.path.isfile(B("final.txt")) and not os.path.exists(B("draft.txt")), "")),
+ ("delete", f"delete {B('old.log')}", None, lambda s: (not os.path.exists(B("old.log")), "")),
+ ("find", f"find all .txt files in {BENCH} and its subfolders and list them", None,
   lambda s: (all(n in s for n in ("todo.txt", "final.txt")), "")),
  ("volume read", "what is the current speaker volume level? don't change it", "Calculator", lambda s: (bool(re.search(r"\d+\s*%|\d+ percent", s)), "")),
  ("sysinfo", "how much RAM does this PC have?", "Calculator", lambda s: (bool(re.search(r"\d+(\.\d+)?\s*GB", s, re.I)), "")),
@@ -124,6 +124,9 @@ async def run_one(i, name, text, target, check):
                 turns=d["turns"], app_seconds=round(d["seconds"], 2), usd=d["session_usd"], verified=ok, note=note, **ev)
 
 def reset():
+    for need in ("Calculator", "Jarvis Bench Pad"):
+        if not find_hwnd(need):
+            raise SystemExit(f"{need} is not open: open it first (see the header). Not running, so no task lands in another window.")
     import shutil
     for n in ("archive",):
         shutil.rmtree(B(n), ignore_errors=True)

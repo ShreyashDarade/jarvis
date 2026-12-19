@@ -1,11 +1,13 @@
 """One rotating log file for the AI side. Records every stage and every UI click forwarded by the gateway.
 
-Never log secrets here: API keys are never passed to any logger, and the internal gateway secret travels in
+Never log secrets here: API keys are never passed to any logger (and anything shaped like one is scrubbed anyway), and the internal gateway secret travels in
 a URL, so the libraries that print URLs are held at WARNING.
 """
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+from .scrub import ScrubFormatter
 
 NAME = "jarvis"
 
@@ -16,7 +18,7 @@ def setup_logging(path: Path) -> logging.Logger:
         return log
     log.setLevel(logging.DEBUG)
     handler = RotatingFileHandler(Path(path), maxBytes=2_000_000, backupCount=3, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S"))
+    handler.setFormatter(ScrubFormatter("%(asctime)s.%(msecs)03d %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S"))
     log.addHandler(handler)
     log.propagate = False
     for noisy in ("websockets", "httpx", "httpcore", "asyncio"):

@@ -23,6 +23,11 @@ var allowedFromBrowser = map[string]bool{
 	"start": true, "audio": true, "stop": true,
 	"hello": true, "get_state": true, "setup": true, "set_models": true, "refresh_models": true,
 	"ui_log": true,
+	// requests, memory and routines (all run in the AI service under the one-time setup policy)
+	"submit": true, "stop_task": true, "queue_clear": true, "history": true,
+	"routine_save": true, "routine_delete": true, "routine_run": true,
+	"memory_reset": true, "resume": true, "resume_dismiss": true,
+	"notes_delete": true, "tool_delete": true, "set_options": true,
 }
 
 // Dialer opens a connection to the AI service.

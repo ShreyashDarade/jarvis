@@ -96,6 +96,11 @@ pub struct Settings {
     /// Where to check for a newer Jarvis: a GitHub releases API address or a JSON manifest
     /// ({"version", "url", "sha256"}). Empty: the project's GitHub releases.
     pub update_url: String,
+    /// OpenAI calls go over one persistent WebSocket (about half the time to the first word).
+    pub ws_mode: bool,
+    /// Live voice ends an utterance after 300 ms of silence instead of 450 ms (measured: final
+    /// words 0.24 s after you stop instead of 0.41 s; a long pause may split a sentence).
+    pub quick_endpoint: bool,
     /// Live session (beta): one realtime connection per task; the screen streams in as it
     /// changes and actions stream out, instead of one request per step.
     pub live_session: bool,
@@ -135,6 +140,8 @@ impl Default for Settings {
             workspace: String::new(),
             all_displays: false,
             live_session: false,
+            ws_mode: true,
+            quick_endpoint: false,
             update_url: String::new(),
             local_only: false,
         }

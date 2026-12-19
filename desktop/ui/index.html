@@ -250,6 +250,14 @@
         <label class="switch"><input type="checkbox" id="fast-mode"><span></span></label>
       </div>
       <div class="form-row">
+        <div><h3>Quick end of speech</h3><p class="help">Live voice treats 0.3 s of silence as the end of what you said instead of 0.45 s: the task starts about 0.17 s sooner, but a pause mid-sentence can split it.</p></div>
+        <label class="switch"><input type="checkbox" id="quick-endpoint"><span></span></label>
+      </div>
+      <div class="form-row">
+        <div><h3>Persistent connection</h3><p class="help">OpenAI calls share one open connection: on the 24-task bench the first word came in 0.67 s instead of 0.84 s, and tasks finished in 1.40 s instead of 1.59 s.</p></div>
+        <label class="switch"><input type="checkbox" id="ws-mode"><span></span></label>
+      </div>
+      <div class="form-row">
         <div><h3>Live session <span class="mono">beta</span></h3><p class="help" id="live-help">One open connection per task: the screen streams in as it changes and actions stream out, instead of one request per step. Needs an OpenAI key with a realtime model.</p></div>
         <label class="switch"><input type="checkbox" id="live-session"><span></span></label>
       </div>

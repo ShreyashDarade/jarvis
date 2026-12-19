@@ -1239,6 +1239,12 @@ impl Exec {
     }
 }
 
+/// The task asks Jarvis to change something (create, write, open, delete...), not just to answer.
+fn asks_for_action(text: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"(?i)(create|make|write|save|open|close|delete|remove|recycle|copy|move|rename|type|paste|click|press|send|set|turn|start|run|install|snap|maximi[sz]e|minimi[sz]e|put|add|clear|replace|fill|enter|draw|mute|unmute|lock)").unwrap()).is_match(text)
+}
+
 /// The program a window belongs to, for per-app notes. Store apps all run inside
 /// ApplicationFrameHost, so their window title names them instead ("Calculator").
 fn app_key(target: isize) -> String {
@@ -1324,8 +1330,17 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
     let ui = hooks::UI_HWND.load(Ordering::Relaxed);
     sys::exclude_from_capture(ui, !settings.show_jarvis_to_model);
 
-    // Target window: a named app, else the last window the owner used.
+    // Target window: a named app, else the last window the owner used. A task tied to a named
+    // window never falls back to another one: if that window is not open, the task stops here.
     let bound = task.target.as_deref().and_then(|t| sys::find_window(t, ui)).map(|w| w.hwnd);
+    if let (Some(t), None) = (task.target.as_deref(), bound) {
+        let msg = format!("No open window matches \"{}\", so Jarvis did nothing.", clip(t, 60));
+        crate::util::warn("task", format!("{} refused: {msg}", task.id));
+        app.bus.emit("run_start", json!({ "run": task.id, "task": task.text, "mode": mode }));
+        app.bus.emit("run_end", json!({ "run": task.id, "status": "error", "summary": msg, "turns": 0, "seconds": 0.0, "session_usd": app.cost.lock().session_usd }));
+        memory::clear_checkpoint();
+        return;
+    }
     let mut target = bound.unwrap_or_else(|| app.last_external.load(Ordering::Relaxed));
     if target == 0 || sys::info(sys::hwnd(target)).is_none() {
         target = sys::windows().into_iter().find(|w| w.hwnd != ui).map(|w| w.hwnd).unwrap_or(0);
@@ -1565,6 +1580,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     let mut verified = false;
     let mut acted_any = false;
     let mut waiting_on_helpers = false;
+    let mut empty_done_checked = false;
 
     let result = loop {
         turn += 1;
@@ -1765,8 +1781,20 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         let fast = settings.fast_mode;
         app.net_at.store(now_ms(), Ordering::Relaxed);
         let t_call = Instant::now();
+        let pool = (spec.id == "openai" && settings.ws_mode).then(|| app.ws_pool.clone());
+        let task_id = task.id.clone();
         let stream = tokio::spawn(async move {
-            chat::stream(&http, chat::Req { spec, key, model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700, fast }, tx).await
+            let req = chat::Req { spec, key: key.clone(), model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700, fast };
+            // OpenAI: the persistent WebSocket first; if it fails before any text arrives, the
+            // same request goes over HTTP.
+            if let (Some(pool), Some(k)) = (pool, key.as_deref()) {
+                match crate::providers::ws::stream(&pool, k, &req, tx.clone()).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.before_text => crate::util::warn("ws", format!("{task_id}: {}; using HTTP for this call", crate::util::clip(&e.err.to_string(), 160))),
+                    Err(e) => return Err(e.err),
+                }
+            }
+            chat::stream(&http, req, tx).await
         });
         app.bus.emit("thinking", json!({ "run": task.id, "turn": turn, "model": model.model.id }));
         crate::util::debug("model", format!("{} turn {turn}: calling {}/{} with {} prompt characters and {} image(s)", task.id, model.spec.id, model.model.id, system.len() + user.len(), images.len()));
@@ -1989,6 +2017,15 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                 crate::util::warn("turn", format!("{} turn {turn}: done refused, a command was never completed: {u}", task.id));
                 break ("error", format!("Not done: {u}"));
             }
+        }
+        // "Done" with nothing run at all, on a task that asks for an action, is a claim without
+        // work: the model gets one more turn to actually do it.
+        if ex.done.is_some() && !empty_done_checked && ex.steps.iter().all(|s| s.starts_with("done") || s.starts_with("note") || s.starts_with("say")) && asks_for_action(&task.text) {
+            empty_done_checked = true;
+            ex.done = None;
+            crate::util::warn("turn", format!("{} turn {turn}: done without any command on an action task; asking again", task.id));
+            feedback.push("You wrote done but ran no command, and the task asks you to do something. Do it now with commands, then done.".into());
+            continue;
         }
         if ex.done.is_some() && ex.helpers.pending.load(Ordering::SeqCst) > 0 {
             ex.done = None;

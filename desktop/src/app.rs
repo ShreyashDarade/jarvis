@@ -71,6 +71,8 @@ pub struct App {
     pub queue: Mutex<std::collections::VecDeque<String>>,
     /// A live-session connection opened ahead of the next task (socket, when, model).
     pub live_spare: Mutex<Option<(crate::agent::runner::LiveWs, std::time::Instant, String)>>,
+    /// The persistent OpenAI connection for the acting model.
+    pub ws_pool: Arc<crate::providers::ws::Pool>,
     live_opening: std::sync::atomic::AtomicBool,
 }
 
@@ -140,6 +142,7 @@ impl App {
             net_at: std::sync::atomic::AtomicU64::new(0),
             queue: Mutex::new(Default::default()),
             live_spare: Mutex::new(None),
+            ws_pool: Arc::new(Default::default()),
             live_opening: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -179,6 +182,12 @@ impl App {
         }
         let Some(a) = self.resolve(&self.settings.read().actor) else { return };
         if a.spec.local {
+            return;
+        }
+        if a.spec.id == "openai" && self.settings.read().ws_mode {
+            if let Some(k) = a.key.clone() {
+                self.ws_pool.refill(k);
+            }
             return;
         }
         self.net_at.store(now, Ordering::Relaxed);
@@ -529,7 +538,7 @@ impl App {
                 "mode": s.mode, "policy": s.policy, "speed": s.speed,
                 "max_turns": s.max_turns, "max_seconds": s.max_seconds, "show_jarvis_to_model": s.show_jarvis_to_model,
                 "cost_warn_usd": s.cost_warn_usd, "cost_cap_usd": s.cost_cap_usd, "custom_instructions": s.custom_instructions,
-                "speak_replies": s.speak_replies, "image_edge": s.image_edge, "fast_mode": s.fast_mode, "workspace": s.workspace, "all_displays": s.all_displays, "live_session": s.live_session, "realtime_model": self.realtime_model().map(|m| m.model.id), "local_only": s.local_only, "update_url": s.update_url, "verify_done": s.verify_done, "risk_check": s.risk_check,
+                "speak_replies": s.speak_replies, "image_edge": s.image_edge, "fast_mode": s.fast_mode, "workspace": s.workspace, "all_displays": s.all_displays, "ws_mode": s.ws_mode, "quick_endpoint": s.quick_endpoint, "live_session": s.live_session, "realtime_model": self.realtime_model().map(|m| m.model.id), "local_only": s.local_only, "update_url": s.update_url, "verify_done": s.verify_done, "risk_check": s.risk_check,
             },
             "notes": s.notes,
             "roles": { "actor": s.actor, "fallback": s.fallback, "router": s.router, "stt": s.stt, "tts": s.tts },

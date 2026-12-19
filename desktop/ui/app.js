@@ -466,6 +466,7 @@ function settingsRender() {
   $("speak-replies").checked = s.speak_replies; $("speak-replies").onchange = (e) => saveSettings({ speak_replies: e.target.checked });
   $("voice-help").textContent = st.role_labels.tts ? `Spoken with ${st.role_labels.tts.model}.` : st.windows_voices?.length ? `Spoken with the Windows voice ${st.windows_voices[0]} on this PC.` : "Replies show as text.";
   const tog = (id, key) => { $(id).checked = !!s[key]; $(id).onchange = (e) => saveSettings({ [key]: e.target.checked }); };
+  tog("ws-mode", "ws_mode"); tog("quick-endpoint", "quick_endpoint");
   tog("live-session", "live_session");
   $("live-session").disabled = !st.realtime_model;
   $("live-help").textContent = st.realtime_model ? `One open connection per task with ${st.realtime_model}: the screen streams in as it changes and actions stream out, instead of one request per step.` : "Needs an OpenAI key with a realtime model; none is available now.";

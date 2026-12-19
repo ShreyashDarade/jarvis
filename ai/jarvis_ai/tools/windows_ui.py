@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ..domain.ports import Risk
+from ..policy.safety import hidden_char
 from .apps import score as _app_score
 
 
@@ -110,6 +111,8 @@ def invalid_text_reason(text: str) -> str | None:
         if unicodedata.category(ch) in {"Cc", "Zl", "Zp"}:
             return ("text may not contain new lines, tabs or other control characters; "
                     "use the key tool to press Enter")
+        if hidden_char(ch):
+            return f"text may not contain hidden direction or zero-width characters (U+{ord(ch):04X})"
     return None
 
 
@@ -123,6 +126,7 @@ class Desktop(Protocol):
     def type_text(self, window: Window, text: str) -> None: ...
     def press_key(self, window: Window, key_code: int, modifier_codes: list[int]) -> None: ...
     def read_screen(self, window: Window, find_text: str = "") -> dict[str, Any]: ...
+    def capture(self, window: Window, path: str, max_dim: int = 2600) -> dict[str, Any]: ...
 
 
 class Win32Desktop:
@@ -307,6 +311,68 @@ class Win32Desktop:
         events += [(key_code, 0, 0), (key_code, 0, KEYEVENTF_KEYUP)]
         events += [(code, 0, KEYEVENTF_KEYUP) for code in reversed(modifier_codes)]
         self._send(events)
+
+    def capture(self, window: Window, path: str, max_dim: int = 2600) -> dict[str, Any]:
+        """Saves the window's current pixels (read from the screen, so it must be in front) to a BMP file, scaled
+        down to fit `max_dim`. Returns {scale, origin}: the scale used and where the window's client area starts
+        inside the picture, in picture pixels."""
+        u, g = self.user32, self.gdi32
+        rect = wintypes.RECT()
+        if not u.GetWindowRect(window.handle, ctypes.byref(rect)):
+            raise RuntimeError("could not read the window's position")
+        rw, rh = rect.right - rect.left, rect.bottom - rect.top
+        if rw < 4 or rh < 4:
+            raise RuntimeError("the window is too small or minimized")
+        scale = min(1.0, max_dim / max(rw, rh))
+        tw, th = max(1, int(rw * scale)), max(1, int(rh * scale))
+        point = wintypes.POINT(0, 0)
+        u.ClientToScreen(window.handle, ctypes.byref(point))
+        origin = (round((point.x - rect.left) * scale), round((point.y - rect.top) * scale))
+        vp = ctypes.c_void_p
+        u.GetDC.restype, u.GetDC.argtypes = vp, [vp]
+        u.ReleaseDC.restype, u.ReleaseDC.argtypes = ctypes.c_int, [vp, vp]
+        g.CreateCompatibleDC.restype, g.CreateCompatibleDC.argtypes = vp, [vp]
+        g.CreateCompatibleBitmap.restype, g.CreateCompatibleBitmap.argtypes = vp, [vp, ctypes.c_int, ctypes.c_int]
+        g.SelectObject.restype, g.SelectObject.argtypes = vp, [vp, vp]
+        g.SetStretchBltMode.restype, g.SetStretchBltMode.argtypes = ctypes.c_int, [vp, ctypes.c_int]
+        g.StretchBlt.restype = wintypes.BOOL
+        g.StretchBlt.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+        g.GetDIBits.restype = ctypes.c_int
+        g.GetDIBits.argtypes = [vp, vp, wintypes.UINT, wintypes.UINT, vp, vp, wintypes.UINT]
+        g.DeleteObject.restype, g.DeleteObject.argtypes = wintypes.BOOL, [vp]
+        g.DeleteDC.restype, g.DeleteDC.argtypes = wintypes.BOOL, [vp]
+
+        class _BmiHeader(ctypes.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+        screen = u.GetDC(None)
+        mem = g.CreateCompatibleDC(screen)
+        bitmap = g.CreateCompatibleBitmap(screen, tw, th)
+        try:
+            old = g.SelectObject(mem, bitmap)
+            g.SetStretchBltMode(mem, 4)  # HALFTONE: readable text when scaled down
+            if not g.StretchBlt(mem, 0, 0, tw, th, screen, rect.left, rect.top, rw, rh, 0x00CC0020):
+                raise RuntimeError("the screen copy failed")
+            header = _BmiHeader(ctypes.sizeof(_BmiHeader), tw, th, 1, 32, 0, 0, 0, 0, 0, 0)  # positive height: bottom-up
+            pixels = ctypes.create_string_buffer(tw * th * 4)
+            if g.GetDIBits(mem, bitmap, 0, th, pixels, ctypes.byref(header), 0) == 0:
+                raise RuntimeError("could not read the copied pixels")
+            g.SelectObject(mem, old)
+        finally:
+            g.DeleteObject(bitmap)
+            g.DeleteDC(mem)
+            u.ReleaseDC(None, screen)
+        import struct
+        offset = 14 + ctypes.sizeof(_BmiHeader)
+        with open(path, "wb") as f:
+            f.write(b"BM" + struct.pack("<IHHI", offset + len(pixels.raw), 0, 0, offset))
+            f.write(bytes(header))
+            f.write(pixels.raw)
+        return {"scale": scale, "origin": origin, "width": tw, "height": th}
 
     def read_screen(self, window: Window, find_text: str = "") -> dict[str, Any]:
         """Inspect visible UI elements, text labels, and buttons in the window."""
@@ -507,6 +573,7 @@ class FocusWindow(_WindowTool):
             "window": {
                 "id": win.window_id,
                 "title": win.title,
+                "app": win.process_name,
                 "client_size": {"width": win.client_width, "height": win.client_height},
             },
             "summary": f"Brought “{win.title}” to the foreground",
@@ -550,7 +617,7 @@ class InspectActiveWindow(_WindowTool):
                 if other_windows:
                     self._desktop.activate(other_windows[0])
                     window = self._desktop.foreground() or other_windows[0]
-        return {"ok": True, "window": {"id": window.window_id, "title": window.title,
+        return {"ok": True, "window": {"id": window.window_id, "title": window.title, "app": window.process_name,
                                          "client_size": {"width": window.client_width, "height": window.client_height}},
                 "summary": f"Looked at the window “{window.title}”"}
 

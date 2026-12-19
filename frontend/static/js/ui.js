@@ -26,7 +26,8 @@ const CAP_HINTS = {
   windows: "Typing and clicking in apps is off. Start Jarvis with .\\start.ps1 (without -NoWindowsUi) to turn it on.",
 };
 const POLICY_KEYS = ["allow_consequential", "allow_commands", "allow_code", "allow_screen"];
-const MODEL_ROLES = { voice: "model-voice", backend: "model-backend", code: "model-code" };
+const MODEL_ROLES = { voice: "model-voice", backend: "model-backend", code: "model-code", checker: "model-checker" };
+const OPTION_KEYS = ["risk_check", "keep_history"];
 
 // Keep the newest line visible by scrolling the log itself. scrollIntoView would also scroll the page.
 const stickToBottom = () => { const log = $("log"); log.scrollTop = log.scrollHeight; };
@@ -62,7 +63,7 @@ export const ui = {
   },
 
   // ---- models ---------------------------------------------------------------------------------------
-  /** Fills the three dropdowns with what the providers returned live; nothing is hard-coded. */
+  /** Fills the four dropdowns with what the providers returned live; nothing is hard-coded. */
   showModels(state) {
     for (const [role, id] of Object.entries(MODEL_ROLES)) {
       const sel = $(id), info = state.models?.[role] ?? { options: [], selected: "" };
@@ -87,6 +88,40 @@ export const ui = {
   modelChoice: () => Object.fromEntries(Object.entries(MODEL_ROLES).map(([role, id]) => [role, $(id).value])),
   onModelChange: (fn) => Object.values(MODEL_ROLES).forEach((id) => ($(id).onchange = (e) => fn(e.target.id, e.target.value))),
   onRefreshModels: (fn) => ($("refresh-models").onclick = fn),
+
+  // ---- settings toggles -----------------------------------------------------------------------------
+  showOptions(options) {
+    for (const key of OPTION_KEYS) if (options && key in options) $(`opt-${key}`).checked = Boolean(options[key]);
+  },
+  onOptionChange: (fn) => OPTION_KEYS.forEach((key) => ($(`opt-${key}`).onchange = (e) => fn(key, e.target.checked))),
+
+  // ---- typed requests, queue, stop, resume ----------------------------------------------------------
+  onRequest(fn) {
+    const text = () => { const v = $("request-text").value.trim(); return v; };
+    const send = (queue) => { const v = text(); if (!v) return; $("request-text").value = ""; fn(v, queue); };
+    $("request-form").onsubmit = (e) => { e.preventDefault(); send(false); };
+    $("request-queue").onclick = () => send(true);
+    $("request-text").onkeydown = (e) => { if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); send(true); } };
+  },
+  onStop: (fn) => ($("request-stop").onclick = fn),
+  onQueueClear: (fn) => ($("queue-clear").onclick = fn),
+  /** Shows what is running and what waits: the Stop button appears while there is work. */
+  showWork(work, voiceOpen) {
+    const busy = Boolean(work?.running || work?.voice_busy || work?.queue?.length);
+    $("request-stop").hidden = !busy;
+    $("request-queue").title = work?.running || work?.voice_busy ? "Run this after the current work" : "Nothing is running; this starts it now";
+    const q = work?.queue ?? [];
+    $("queue-box").hidden = q.length === 0;
+    $("queue-list").textContent = "";
+    for (const t of q) $("queue-list").append(el("li", "", t));
+    return busy;
+  },
+  setRequestEnabled(on) { for (const id of ["request-text", "request-send", "request-queue"]) $(id).disabled = !on; },
+  showResume(interrupted, running) {
+    $("resume").hidden = !interrupted || Boolean(running);
+    if (interrupted) $("resume-text").textContent = `Jarvis stopped during “${interrupted.text.slice(0, 70)}”${interrupted.steps ? ` after ${interrupted.steps} step${interrupted.steps === 1 ? "" : "s"}` : ""}.`;
+  },
+  onResume: (go, no) => { $("resume-go").onclick = go; $("resume-no").onclick = no; },
 
   // ---- session --------------------------------------------------------------------------------------
   onStart: (fn) => ($("start").onclick = fn),
@@ -134,6 +169,8 @@ export const ui = {
     $("end").hidden = true;
     $("kill").disabled = true;
     $("rerun-setup").disabled = true;
+    $("open-memory").disabled = true;
+    ui.setRequestEnabled(false);
     ui.setState("stopped", "Everything was stopped. Start Jarvis again to continue.");
   },
 

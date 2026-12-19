@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod voice;
 pub mod live_stt;
+pub mod ws;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,7 @@ const PRICES: &[(&str, f64, f64)] = &[
     ("gpt-6.2-sol", 2.0, 10.0), ("gpt-6.1-sol", 2.0, 10.0), ("gpt-6-sol", 2.0, 10.0),
     // Realtime (live session), text rates from OpenAI's pricing page; screen images bill at $5/1M in.
     ("gpt-realtime", 4.0, 16.0), ("gpt-realtime-2", 4.0, 24.0), ("gpt-realtime-2.1", 4.0, 24.0),
+    ("gpt-5.4-nano", 0.2, 1.25),
     ("gpt-6.1-terra", 1.0, 5.0), ("gpt-6-luna", 0.10, 0.50), ("gpt-5.6-sol", 5.0, 30.0),
     ("gpt-5.6-terra", 2.0, 12.0), ("gpt-5.5", 5.0, 30.0), ("gpt-5.4-mini", 0.75, 4.50), ("gpt-4.1-mini", 0.40, 1.60), ("gpt-4.1-nano", 0.10, 0.40),
     ("gpt-4.1", 2.0, 8.0), ("gpt-4o-mini", 0.15, 0.60), ("gpt-4o", 2.50, 10.0),
