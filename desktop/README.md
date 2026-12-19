@@ -187,8 +187,8 @@ GDI screen copy, DWM, `Windows.Media.Ocr` (text recognition), SAPI 5.4 in-proces
 | Acts | `gpt-6.1-terra` (Fast mode) | Responses API over WebSocket (`wss://api.openai.com/v1/responses`), HTTP Chat Completions as fallback |
 | Backup | `gpt-6.2-sol` | same |
 | Checks (done, risky steps) | `gpt-5.4-nano` | Chat Completions |
-| Hears you | `gpt-4o-mini-transcribe` | Realtime transcription WebSocket (`/v1/realtime?intent=transcription`), `/v1/audio/transcriptions` |
-| Speaks | `gpt-4o-mini-tts` | `/v1/audio/speech` |
+| Hears you | `gpt-4o-mini-transcribe` (measured fastest of five, all equally accurate; the newer `gpt-transcribe`, `gpt-live-transcribe` and `gpt-realtime-whisper` work too: for the last two, which do not detect the end of speech, Jarvis ends each utterance after a 0.45 s pause) | Realtime transcription WebSocket (`/v1/realtime?intent=transcription`), `/v1/audio/transcriptions` |
+| Speaks (only with Speak replies on; off by default) | `gpt-4o-mini-tts` | `/v1/audio/speech` |
 | Live session (beta) | `gpt-realtime-2.1` | Realtime WebSocket |
 
 Other providers use their own APIs: Anthropic Messages (`anthropic-version: 2023-06-01`), Gemini

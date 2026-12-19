@@ -311,10 +311,12 @@ pub async fn discover(http: &reqwest::Client, s: &Spec, key: Option<&str>) -> Re
                 mi.context = m["context_length"].as_u64().or_else(|| m["context_window"].as_u64()).or_else(|| m["max_context_length"].as_u64());
                 match s.id {
                     "openai" => {
-                        if lid.contains("transcribe") || lid.starts_with("whisper") {
+                        if lid.contains("transcribe") || lid.contains("whisper") {
+                            // Every speech-to-text model, newest included (gpt-live-transcribe,
+                            // gpt-realtime-whisper); speaker-labelling ones are not for commands.
                             mi.chat = false;
-                            mi.stt = !lid.contains("diarize") && !lid.contains("live");
-                            mi.stt_stream = lid.contains("transcribe");
+                            mi.stt = !lid.contains("diarize");
+                            mi.stt_stream = lid.contains("transcribe") || lid.contains("realtime-whisper");
                             mi.vision = Vision::No;
                         } else if lid.starts_with("gpt-realtime") && !lid.contains("mini") && !lid.contains("translate") && !lid.contains("whisper") {
                             // Live session model: not a chat model, kept for the live session mode.

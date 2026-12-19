@@ -609,7 +609,10 @@ function setupRender() {
   if (st.installed && S.step === 1 && !S.installedNow) S.step = 2;
   setupStep(S.step);
   // Keys Jarvis found (pasted here, or set in Windows' environment) and what each can do.
-  const found = S.models.filter((p) => p.configured && !p.local);
+  // Once a working key fills the roles, keys that are refused (no credit, revoked) are not shown
+  // here; the Models tab still lists them.
+  const working = !!st.role_labels?.actor;
+  const found = S.models.filter((p) => p.configured && !p.local && !(working && (p.blocked || !p.ok)));
   const rows = found.map((p) => {
     const bad = !p.ok || p.blocked;
     const from = p.key_source === "environment" ? " (key found in Windows' environment)" : "";

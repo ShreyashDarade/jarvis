@@ -15,7 +15,13 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// Models the realtime transcription session accepts.
 pub fn supports(provider: &str, model: &str) -> bool {
-    provider == "openai" && (model.contains("transcribe") || model == "whisper-1")
+    provider == "openai" && (model.contains("transcribe") || model == "whisper-1" || model.contains("realtime-whisper"))
+}
+
+/// The newest live models do not detect the end of speech themselves; Jarvis does it for them
+/// and commits each utterance (speech, then a pause).
+fn needs_local_endpoint(model: &str) -> bool {
+    model.contains("live-transcribe") || model.contains("realtime-whisper")
 }
 
 use crate::agent::instant::is_stop;
@@ -30,10 +36,13 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
         .map_err(|_| anyhow!("speech service did not answer in 8 s"))?
         .map_err(|e| anyhow!("speech service: {e}"))?;
     let (mut up, mut down) = ws.split();
+    let pause_ms: u64 = if app.settings.read().quick_endpoint { 300 } else { 450 };
+    let local_end = needs_local_endpoint(&model);
+    let turn = if local_end { Value::Null } else { json!({ "type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": pause_ms }) };
     let session = json!({ "type": "session.update", "session": { "type": "transcription", "audio": { "input": {
         "format": { "type": "audio/pcm", "rate": 24000 },
         "transcription": { "model": model },
-        "turn_detection": { "type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": if app.settings.read().quick_endpoint { 300 } else { 450 } },
+        "turn_detection": turn,
         "noise_reduction": { "type": "near_field" }
     }}}});
     up.send(Message::Text(session.to_string().into())).await?;
@@ -45,6 +54,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
         let mut partial = String::new();
         let mut bytes_sent: u64 = 0;
         let mut speech_at: Option<std::time::Instant> = None;
+        let (mut in_speech, mut quiet_since): (bool, Option<std::time::Instant>) = (false, None);
         // Early start: when speech stops and the words heard so far already make a task, it starts
         // then instead of after the final transcript (a few hundred ms sooner). The final words
         // then either match (nothing more to do) or steer the task with the correction.
@@ -54,6 +64,34 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                 frame = rx.recv() => match frame {
                     Some(pcm) => {
                         bytes_sent += pcm.len() as u64;
+                        // Models without their own end-of-speech detection: speech is a run of
+                        // louder frames; a pause of `pause_ms` after it ends the utterance.
+                        if local_end {
+                            let n = (pcm.len() / 2).max(1);
+                            let sum: f64 = pcm.chunks_exact(2).map(|b| { let v = i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0; v * v }).sum();
+                            let rms = (sum / n as f64).sqrt();
+                            if rms > 0.012 {
+                                if !in_speech {
+                                    in_speech = true;
+                                    speech_at = Some(std::time::Instant::now());
+                                    partial.clear();
+                                    app.bus.emit("listening", json!({ "on": true, "speaking": true }));
+                                }
+                                quiet_since = None;
+                            } else if in_speech {
+                                let q = *quiet_since.get_or_insert_with(std::time::Instant::now);
+                                if q.elapsed().as_millis() as u64 >= pause_ms {
+                                    in_speech = false;
+                                    quiet_since = None;
+                                    app.bus.emit("listening", json!({ "on": true, "speaking": false }));
+                                    let _ = up.send(Message::Text(json!({ "type": "input_audio_buffer.append", "audio": base64::engine::general_purpose::STANDARD.encode(&pcm) }).to_string().into())).await;
+                                    if up.send(Message::Text(json!({ "type": "input_audio_buffer.commit" }).to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         let ev = json!({ "type": "input_audio_buffer.append", "audio": base64::engine::general_purpose::STANDARD.encode(&pcm) });
                         if up.send(Message::Text(ev.to_string().into())).await.is_err() {
                             warn("voice", "speech service closed the session");

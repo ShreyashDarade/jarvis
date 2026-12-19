@@ -107,8 +107,8 @@ key can use and fills five roles from that list. You can change any of them on t
 | Acts | looks at the screen and decides each step | `gpt-6.1-terra` |
 | Backup | takes over if the first model fails | `gpt-6.2-sol` |
 | Checks | double-checks that a task is really finished, and rates risky steps | `gpt-5.4-nano` |
-| Hears you | turns your voice into text | `gpt-4o-mini-transcribe` |
-| Speaks | reads answers aloud | `gpt-4o-mini-tts` |
+| Hears you | turns your voice into text | `gpt-4o-mini-transcribe` (the fastest accurate one measured; `gpt-transcribe`, `gpt-live-transcribe` and `gpt-realtime-whisper` can be picked too) |
+| Speaks | reads answers aloud, only if you turn on **Speak replies** (off by default: answers are text) | `gpt-4o-mini-tts` |
 
 Keys from Anthropic, Google Gemini, OpenRouter, Groq, xAI, Mistral and DeepSeek work too, as do
 models running on your own PC through Ollama or LM Studio. Without a voice model, Jarvis uses the

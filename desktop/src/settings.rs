@@ -126,7 +126,7 @@ impl Default for Settings {
             router: None,
             verify_done: true,
             risk_check: true,
-            speak_replies: true,
+            speak_replies: false,
             max_turns: 12,
             max_seconds: 240,
             show_jarvis_to_model: false,
