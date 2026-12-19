@@ -13,7 +13,7 @@ use super::safety::{self, Verdict, Where};
 use crate::app::{App, Resolved, UiCmd};
 use crate::providers::chat::{self, Ev};
 use crate::settings::{Mode, MAX_NOTES, MAX_NOTE_CHARS};
-use crate::util::{audit, clip};
+use crate::util::{audit, clip, now_ms};
 use crate::win::capture::{self, Raw};
 use crate::win::input::{self, Btn, Held, Pace};
 use crate::win::overlay::{Ov, Shape};
@@ -1006,16 +1006,53 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         if let Some(cmds) = super::instant::parse(&task.text, center) {
             crate::util::info("instant", format!("{} handled without a model: {} command(s)", task.id, cmds.len()));
             ex.map = Map { src: scope, iw: scope.w() as u32, ih: scope.h() as u32, grid: false };
+            let mut fell_through = false;
             for (i, cmd) in cmds.into_iter().enumerate() {
                 let line = format!("{cmd:?}");
                 app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": i, "text": describe(&cmd), "status": "running", "instant": true }));
                 let o = ex.exec(&line, cmd).await;
                 app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": i, "status": o.status.s(), "detail": o.detail, "instant": true }));
+                if o.status == Status::Error && i == 0 && !ex.acted {
+                    // Nothing happened yet (say, no window by that name): let the model find a way.
+                    crate::util::info("instant", format!("{} instant command failed ({}); asking the model", task.id, clip(&o.detail, 100)));
+                    fell_through = true;
+                    break;
+                }
                 if o.status != Status::Ok {
                     return ("error", o.detail, 0);
                 }
             }
-            return ("done", "Done without a model call.".into(), 0);
+            if !fell_through {
+                // A read (the volume level) is answered straight away.
+                if !ex.results.is_empty() {
+                    let said = ex.results.drain(..).map(|r| r.trim().to_string()).collect::<Vec<_>>().join("; ");
+                    let said = match said.strip_prefix("volume ") { Some(v) => format!("The volume is {v}."), None => said };
+                    ex.exec("say", Cmd::Say { text: said.clone() }).await;
+                    return ("done", said, 0);
+                }
+                return ("done", "Done without a model call.".into(), 0);
+            }
+        } else if let Some(label) = super::instant::click_label(&task.text).filter(|_| ex.target != 0) {
+            // "Click Save": when exactly one enabled control has that name, click it directly.
+            let t0 = Instant::now();
+            let els = app.uia.snapshot(ex.target, scope).await;
+            let want = label.to_lowercase();
+            let hits: Vec<usize> = els.iter().filter(|e| e.enabled && !e.password && e.name.trim().to_lowercase() == want).map(|e| e.n).collect();
+            crate::util::info("instant", format!("{} click by label \"{}\": {} matching control(s) in {} ms", task.id, clip(&label, 40), hits.len(), t0.elapsed().as_millis()));
+            if let [n] = hits[..] {
+                ex.els = els;
+                ex.map = Map { src: scope, iw: scope.w() as u32, ih: scope.h() as u32, grid: false };
+                let cmd = Cmd::ClickEl { n, button: dsl::Button::Left, count: 1 };
+                app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": 0, "text": describe(&cmd), "status": "running", "instant": true }));
+                let o = ex.exec(&format!("click #{n}"), cmd).await;
+                app.bus.emit("line", json!({ "run": task.id, "turn": 0, "i": 0, "status": o.status.s(), "detail": o.detail, "instant": true }));
+                if o.status == Status::Ok {
+                    return ("done", format!("Clicked \"{}\" without a model call.", clip(&label, 60)), 0);
+                }
+                if ex.acted {
+                    return ("error", o.detail, 0);
+                }
+            }
         }
     }
 
@@ -1049,6 +1086,11 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     let max_turns = settings.max_turns.clamp(1, 60);
     let mut turn = 0u32;
     let warn_at = settings.cost_warn_usd;
+    // The last picture sent, and whether the next turn needs a new one. After a turn that only
+    // read files, settings or text (nothing on screen moved), the follow-up goes without a
+    // screenshot: smaller, so the model answers sooner.
+    let mut prev: Option<(Arc<Frame>, String, u32, u32)> = None;
+    let mut need_look = true;
 
     let result = loop {
         turn += 1;
@@ -1097,28 +1139,45 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         // Scope follows the target window's monitor (or the bound window).
         let scope = scope_of(ex.target);
         *live.scope.lock() = scope;
-        let frame = {
-            let mut f = live.frame();
-            let wait = Instant::now();
-            while f.as_ref().map_or(true, |fr| fr.raw.src != scope) && wait.elapsed() < Duration::from_millis(1200) {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                f = live.frame();
-            }
-            match f {
-                Some(f) => f,
-                None => break ("error", "Could not capture the screen.".into()),
+        // No new picture when nothing on screen was touched and the screen has not moved by itself.
+        let still = match (&prev, live.frame()) {
+            (Some((pf, ..)), Some(now)) => now.raw.src == pf.raw.src && (now.seq == pf.seq || !capture::changed(&now.thumb, &pf.thumb)),
+            _ => false,
+        };
+        let text_only = !need_look && still && ex.inspect.is_none() && turn > 1;
+        let t_ui = Instant::now();
+        let (frame, img, iw, ih) = if text_only {
+            prev.clone().expect("text_only needs a previous frame")
+        } else {
+            // Capture, encode and read the controls at the same time.
+            let edge = settings.image_edge.clamp(640, 1920);
+            let target = ex.target;
+            let pic = async {
+                let mut f = live.frame();
+                let wait = Instant::now();
+                while f.as_ref().map_or(true, |fr| fr.raw.src != scope) && wait.elapsed() < Duration::from_millis(1200) {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    f = live.frame();
+                }
+                let f = f.ok_or("Could not capture the screen.")?;
+                let f2 = f.clone();
+                match tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, edge, 72)).await {
+                    Ok(Ok((img, iw, ih))) => Ok::<_, &'static str>((f, img, iw, ih)),
+                    _ => Err("Could not encode the screenshot."),
+                }
+            };
+            let controls = async { if target != 0 { app.uia.snapshot(target, scope).await } else { Vec::new() } };
+            let (pic, els) = tokio::join!(pic, controls);
+            ex.els = els;
+            match pic {
+                Ok(v) => v,
+                Err(e) => break ("error", e.into()),
             }
         };
-        let edge = settings.image_edge.clamp(640, 1920);
-        let (img, iw, ih) = {
-            let f = frame.clone();
-            match tokio::task::spawn_blocking(move || capture::encode(&f.raw, None, edge, 72)).await {
-                Ok(Ok(v)) => v,
-                _ => break ("error", "Could not encode the screenshot.".into()),
-            }
-        };
+        prev = Some((frame.clone(), img.clone(), iw, ih));
+        need_look = true;
         ex.map = Map { src: frame.raw.src, iw, ih, grid: model.model.coords_1000 };
-        let mut images = vec![img.clone()];
+        let mut images = if text_only { Vec::new() } else { vec![img.clone()] };
         let inspecting = if let Some(r) = ex.inspect.take() {
             let local = Rect { left: r.left - frame.raw.src.left, top: r.top - frame.raw.src.top, right: r.right - frame.raw.src.left, bottom: r.bottom - frame.raw.src.top };
             let bounds = Rect { left: 0, top: 0, right: frame.raw.w as i32, bottom: frame.raw.h as i32 };
@@ -1132,13 +1191,15 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         } else {
             false
         };
-        let t_ui = Instant::now();
-        ex.els = if ex.target != 0 { app.uia.snapshot(ex.target, scope).await } else { Vec::new() };
-        crate::util::info("turn", format!(
-            "{} turn {turn}: frame #{} {}x{} ({} KB, {} ms old), {} controls read in {} ms{}",
-            task.id, frame.seq, iw, ih, img.len() * 3 / 4 / 1024, frame.at.elapsed().as_millis(), ex.els.len(), t_ui.elapsed().as_millis(),
-            if inspecting { ", plus a zoomed crop" } else { "" }
-        ));
+        if text_only {
+            crate::util::info("turn", format!("{} turn {turn}: screen unchanged since the last look; no screenshot, {} controls kept", task.id, ex.els.len()));
+        } else {
+            crate::util::info("turn", format!(
+                "{} turn {turn}: frame #{} {}x{} ({} KB, {} ms old), {} controls; picture and controls ready in {} ms{}",
+                task.id, frame.seq, iw, ih, img.len() * 3 / 4 / 1024, frame.at.elapsed().as_millis(), ex.els.len(), t_ui.elapsed().as_millis(),
+                if inspecting { ", plus a zoomed crop" } else { "" }
+            ));
+        }
         let els_text = element_lines(&ex.els, &ex.map);
         let cur = sys::cursor();
         let cursor = frame.raw.src.contains(cur.0, cur.1).then(|| ex.map.to_model(cur.0, cur.1));
@@ -1147,11 +1208,11 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             (None, Some(w)) => format!("the screen; front window \"{}\" ({})", clip(&w.title, 50), w.process.trim_end_matches(".exe")),
             _ => "the screen".into(),
         };
-        app.bus.emit("frame", json!({
+        if !text_only { app.bus.emit("frame", json!({
             "run": task.id, "turn": turn, "seq": frame.seq, "jpeg": img, "w": iw, "h": ih, "grid": ex.map.grid,
             "age_ms": frame.at.elapsed().as_millis() as u64,
             "elements": ex.els.iter().map(|e| { let (x, y) = ex.map.to_model(e.rect.center().0, e.rect.center().1); json!({ "n": e.n, "role": e.role, "name": e.name, "x": x, "y": y }) }).collect::<Vec<_>>(),
-        }));
+        })); }
         let steering = shared.steering.lock().clone();
         let notes = app.settings.read().notes.clone();
         let user = prompt::user(&prompt::Ctx {
@@ -1173,6 +1234,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             windows: &window_list(hooks::UI_HWND.load(Ordering::Relaxed)),
             inspect: inspecting,
             results: &ex.results,
+            fresh: !text_only,
         });
         feedback.clear();
         ex.results.clear();
@@ -1190,9 +1252,11 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         let http = app.http.clone();
         let (spec, key, m2) = (model.spec, model.key.clone(), model.model.clone());
         let (sys_text, user_text, imgs) = (system.clone(), user.clone(), images.clone());
+        let fast = settings.fast_mode;
+        app.net_at.store(now_ms(), Ordering::Relaxed);
         let t_call = Instant::now();
         let stream = tokio::spawn(async move {
-            chat::stream(&http, chat::Req { spec, key, model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700 }, tx).await
+            chat::stream(&http, chat::Req { spec, key, model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700, fast }, tx).await
         });
         app.bus.emit("thinking", json!({ "run": task.id, "turn": turn, "model": model.model.id }));
         crate::util::debug("model", format!("{} turn {turn}: calling {}/{} with {} prompt characters and {} image(s)", task.id, model.spec.id, model.model.id, system.len() + user.len(), images.len()));
@@ -1203,6 +1267,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         let mut first_token: Option<u128> = None;
         let mut i = 0usize;
         let mut usage = (0u64, 0u64, 0u64);
+        let mut tier_fast = false;
         let mut stop_reason = String::new();
         let mut raw_text = String::new();
         let mut failed_this_turn = false;
@@ -1224,7 +1289,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                     raw_text.push_str(&t);
                     todo = lines.push(&t);
                 }
-                Some(Ev::Usage { input, cached, output }) => usage = (input, cached, output),
+                Some(Ev::Usage { input, cached, output, fast }) => { usage = (input, cached, output); tier_fast = fast; }
                 Some(Ev::Stop(s)) => stop_reason = s,
                 None => {
                     if let Some(last) = lines.flush() {
@@ -1252,9 +1317,10 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                             app.overlay.send(Ov::Status(Some(format!("{}   ·   Esc twice stops", caption(&text)))));
                         }
                         let acts = cmd.acts();
+                        let on_screen = cmd.on_screen();
                         let big = cmd.big_change();
                         let is_done = matches!(cmd, Cmd::Done { .. });
-                        if acts && pre_action.is_none() {
+                        if on_screen && pre_action.is_none() {
                             pre_action = live.frame().map(|f| (f.thumb.clone(), f.seq));
                         }
                         let t0 = Instant::now();
@@ -1264,7 +1330,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                         history.push(format!("{} -> {}{}", clip(&text, 80), o.status.s(), if o.status == Status::Ok { String::new() } else { format!(" ({})", clip(&o.detail, 80)) }));
                         sig.push_str(&text);
                         i += 1;
-                        if acts && o.status == Status::Ok {
+                        if on_screen && o.status == Status::Ok {
                             acted_this_turn = true;
                         }
                         if matches!(o.status, Status::Error | Status::Denied) {
@@ -1303,7 +1369,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             stream.await.unwrap_or_else(|e| Err(anyhow!(e.to_string())))
         };
         if usage.0 + usage.1 + usage.2 > 0 {
-            app.add_usage(&model.model, usage.0, usage.1, usage.2);
+            app.add_usage(&model.model, usage.0, usage.1, usage.2, tier_fast);
         }
         crate::util::info("model", format!(
             "{} turn {turn}: {} first token {} ms, total {} ms, {} line(s){}{}, tokens in {} cached {} out {}",
@@ -1377,6 +1443,9 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             feedback.push("Your last reply had no command lines. Reply with commands only, one per line.".into());
             continue;
         }
+        // The next turn looks again after anything on screen was touched, a failure, an
+        // interruption, or a turn that went without a picture and did not finish.
+        need_look = acted_this_turn || cut || failed_this_turn || text_only;
         // Settle: wait for the screen to change after acting, then the next turn starts at once.
         if acted_this_turn && !cut {
             // Compare with the picture from just before the first action, then wait for it to stop moving.

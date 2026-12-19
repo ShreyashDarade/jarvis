@@ -94,10 +94,19 @@ impl Cmd {
             | Cmd::SetEl { .. } | Cmd::ScrollEl { .. } | Cmd::KeyDown { .. } | Cmd::KeyUp { .. } | Cmd::Hold { .. } | Cmd::Paste { .. }
         ) || matches!(self, Cmd::Sys(s) if !s.reads())
     }
-    /// Changes the screen enough that the rest of this turn's plan is probably stale.
+    /// Changes the screen enough that the rest of this turn's plan is probably stale. Maximising,
+    /// restoring or snapping the bound window keeps its controls, and Jarvis checks the result
+    /// itself, so those do not end the turn.
     pub fn big_change(&self) -> bool {
         matches!(self, Cmd::Open { .. } | Cmd::Run { .. })
-            || matches!(self, Cmd::Sys(Sys::WinFocus { .. } | Sys::ShowDesktop | Sys::WinState { .. } | Sys::FileReveal { .. } | Sys::Lock))
+            || matches!(self, Cmd::Sys(Sys::WinFocus { .. } | Sys::ShowDesktop | Sys::FileReveal { .. } | Sys::Lock))
+            || matches!(self, Cmd::Sys(Sys::WinState { op: crate::win::control::WinOp::Close | crate::win::control::WinOp::Minimize, .. }))
+    }
+    /// Acts on what is on screen, so the next turn needs a fresh look. File, clipboard and volume
+    /// commands change nothing visible: after them the screen need not be watched or re-sent.
+    pub fn on_screen(&self) -> bool {
+        self.acts()
+            && !matches!(self, Cmd::Sys(Sys::ClipSet { .. } | Sys::FileWrite { .. } | Sys::FileMkdir { .. } | Sys::FileCopy { .. } | Sys::FileMove { .. } | Sys::FileDelete { .. } | Sys::Volume { .. }))
     }
 }
 

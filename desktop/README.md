@@ -46,15 +46,32 @@ or ✕ and its time. The same step appears as a caption on screen.
   read. Windows, files, clipboard, volume, processes and system facts are direct Windows API commands.
 - `say "… {#N}"` reads a control's value after the actions run, so most tasks finish in one model call.
 - Thinking is off for the acting model; a stronger backup takes over on failure.
-- Simple phrases ("open notepad", "scroll down", "volume up") run with no model call.
+- Fast mode (Settings, on by default) asks OpenAI for its low-latency tier. Its tokens cost twice the
+  standard price; the cost meter charges that only when OpenAI confirms the call ran in Fast mode.
+- The picture and the control list are prepared at the same time (about 150 ms).
+- A follow-up turn after reading a file, the volume or system facts goes without a screenshot when
+  nothing on screen changed. Maximise, restore and snap no longer end the model's turn, and file,
+  clipboard and volume commands do not wait for the screen to change.
+- Clicking into the text box or starting the microphone opens the connection to the model provider
+  ahead of the task.
+- Simple phrases run with no model call: "open notepad", "scroll down", "volume up", "volume 30",
+  "what's the volume", "maximize chrome", "snap notepad left", "switch to excel", "lock the PC", and
+  "click Save" when exactly one control in the window has that name.
 - Voice streams to OpenAI's realtime transcription while you speak.
 
-Measured on the development PC with `gpt-6.1-terra`:
-- "calculate 64 times 12 and tell me": 2.0 s, one model call.
-- Snap a window and list the open windows: 4.9 s.
-- Read a file, write a summary, make a folder and move a file: 7.8 s.
-- A key is checked and its models listed in about 1 s.
-- Final transcript about 0.45 s after you stop talking.
+Measured on the development PC with `gpt-6.1-terra`, 24 tasks in Calculator, a text box, a scratch
+folder and Windows settings, all checked afterwards (19 December 2026):
+
+| | Standard | Fast mode |
+|---|---|---|
+| Typical task | 2.2 s | 1.5 s |
+| One model call | 2.2 s | 1.5 s |
+| Read, then answer (two calls) | 3.2 s | 2.2 s |
+| No model call | 0.3 s | 0.3 s |
+| All 24 tasks | $0.035 | $0.072 |
+
+A key is checked and its models listed in about 1 s. The final transcript arrives about 0.45 s after
+you stop talking.
 
 ## Safety
 

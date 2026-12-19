@@ -122,6 +122,8 @@ pub struct Ctx<'a> {
     pub inspect: bool,
     /// Text that read commands (file read, window list, read #N...) returned last turn.
     pub results: &'a [String],
+    /// False when this turn carries no screenshot because nothing on screen changed.
+    pub fresh: bool,
 }
 
 pub fn user(c: &Ctx) -> String {
@@ -137,10 +139,17 @@ pub fn user(c: &Ctx) -> String {
         s.push_str(&format!("Notes you saved earlier: {}\n", c.notes.join(" | ")));
     }
     let grid = if c.coords_1000 { " (answer in the 0-1000 grid)" } else { "" };
-    s.push_str(&format!(
-        "Screenshot: {}x{} px of {}{}. Turn {} of {}. t={:.1}s since the task began.\n",
-        c.img_w, c.img_h, c.scope, grid, c.turn, c.max_turns, c.elapsed_s
-    ));
+    if c.fresh {
+        s.push_str(&format!(
+            "Screenshot: {}x{} px of {}{}. Turn {} of {}. t={:.1}s since the task began.\n",
+            c.img_w, c.img_h, c.scope, grid, c.turn, c.max_turns, c.elapsed_s
+        ));
+    } else {
+        s.push_str(&format!(
+            "No screenshot this turn: nothing on screen changed since your last look ({}x{} px of {}{}); element numbers and coordinates still hold. If you must see the screen, end the turn without done and the next turn brings a picture. Turn {} of {}. t={:.1}s since the task began.\n",
+            c.img_w, c.img_h, c.scope, grid, c.turn, c.max_turns, c.elapsed_s
+        ));
+    }
     if !c.windows.is_empty() {
         s.push_str(&format!("Open windows: {}\n", c.windows));
     }

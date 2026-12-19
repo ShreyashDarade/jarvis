@@ -65,6 +65,8 @@ pub struct App {
     pub last_external: AtomicIsize,
     /// Providers whose current key passed (or failed) a real call check.
     pub probed: Mutex<std::collections::HashSet<String>>,
+    /// When Jarvis last talked to the acting model's provider (ms since the epoch).
+    pub net_at: std::sync::atomic::AtomicU64,
 }
 
 /// A resolved model: its provider spec, its catalog entry and the key to call it with.
@@ -98,7 +100,30 @@ impl App {
             cost: Mutex::new(Cost::default()),
             last_external: AtomicIsize::new(0),
             probed: Mutex::new(Default::default()),
+            net_at: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Opens the connection to the acting model's provider ahead of a task (the owner clicked the
+    /// text box or the microphone), so the task's first call skips TCP and TLS set-up. Skipped when
+    /// the pooled connection is still fresh.
+    pub fn warm(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        let now = now_ms();
+        if now.saturating_sub(self.net_at.load(Ordering::Relaxed)) < 45_000 {
+            return;
+        }
+        let Some(a) = self.resolve(&self.settings.read().actor) else { return };
+        if a.spec.local {
+            return;
+        }
+        self.net_at.store(now, Ordering::Relaxed);
+        let (http, url) = (self.http.clone(), providers::base_url(a.spec));
+        tokio::spawn(async move {
+            let t = std::time::Instant::now();
+            let r = http.head(&url).timeout(std::time::Duration::from_secs(5)).send().await;
+            crate::util::debug("warm", format!("{url}: {} in {} ms", r.map(|r| r.status().as_u16().to_string()).unwrap_or_else(|e| e.to_string()), t.elapsed().as_millis()));
+        });
     }
 
     pub fn ui(&self, c: UiCmd) {
@@ -411,7 +436,7 @@ impl App {
                 "mode": s.mode, "policy": s.policy, "speed": s.speed,
                 "max_turns": s.max_turns, "max_seconds": s.max_seconds, "show_jarvis_to_model": s.show_jarvis_to_model,
                 "cost_warn_usd": s.cost_warn_usd, "cost_cap_usd": s.cost_cap_usd, "custom_instructions": s.custom_instructions,
-                "speak_replies": s.speak_replies, "image_edge": s.image_edge,
+                "speak_replies": s.speak_replies, "image_edge": s.image_edge, "fast_mode": s.fast_mode,
             },
             "notes": s.notes,
             "roles": { "actor": s.actor, "fallback": s.fallback, "stt": s.stt, "tts": s.tts },
@@ -506,15 +531,17 @@ impl App {
         false
     }
 
-    pub fn add_usage(&self, m: &ModelInfo, input: u64, cached: u64, output: u64) -> f64 {
-        let usd = m.price.map(|(i, o)| (input as f64 * i + cached as f64 * i * 0.1 + output as f64 * o) / 1e6).unwrap_or(0.0);
+    /// `fast`: billed at OpenAI's Fast mode rate, which its pricing page lists at twice Standard.
+    pub fn add_usage(&self, m: &ModelInfo, input: u64, cached: u64, output: u64, fast: bool) -> f64 {
+        let mult = if fast { 2.0 } else { 1.0 };
+        let usd = mult * m.price.map(|(i, o)| (input as f64 * i + cached as f64 * i * 0.1 + output as f64 * o) / 1e6).unwrap_or(0.0);
         let mut c = self.cost.lock();
         c.calls += 1;
         c.input += input;
         c.cached += cached;
         c.output += output;
         c.session_usd += usd;
-        crate::util::info("cost", format!("{}: {input} in, {cached} cached, {output} out = ${usd:.5}; session ${:.4}", m.id, c.session_usd));
+        crate::util::info("cost", format!("{}{}: {input} in, {cached} cached, {output} out = ${usd:.5}; session ${:.4}", m.id, if fast { " (Fast mode)" } else { "" }, c.session_usd));
         self.bus.emit("cost", json!({ "cost": *c, "last": { "model": m.id, "input": input, "cached": cached, "output": output, "usd": usd } }));
         usd
     }

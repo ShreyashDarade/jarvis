@@ -167,6 +167,9 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
             s.show_jarvis_to_model = b;
             app.ui(UiCmd::CaptureVisible(b));
         }
+        if let Some(b) = v.get("fast_mode").and_then(Value::as_bool) {
+            s.fast_mode = b;
+        }
         if let Some(b) = v.get("speak_replies").and_then(Value::as_bool) {
             s.speak_replies = b;
         }
@@ -210,6 +213,10 @@ struct TaskBody {
     text: String,
     mode: Option<Mode>,
     target: Option<String>,
+}
+async fn warm(State(app): S) -> StatusCode {
+    app.warm();
+    StatusCode::NO_CONTENT
 }
 async fn task(State(app): S, Json(b): Json<TaskBody>) -> Response {
     match app.start_task(b.text, b.mode, b.target.filter(|t| !t.trim().is_empty())) {
@@ -423,6 +430,7 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {
         .route("/api/memory", axum::routing::delete(clear_notes))
         .route("/api/task", post(task))
         .route("/api/stop", post(stop))
+        .route("/api/warm", post(warm))
         .route("/api/ui-log", post(ui_log))
         .route("/api/voice", post(transcribe))
         .route("/api/speak", get(speak))

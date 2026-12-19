@@ -221,8 +221,18 @@ function wav(chunks, rate) {
   for (const c of chunks) for (let i = 0; i < c.length; i++, o += 2) v.setInt16(o, Math.max(-1, Math.min(1, c[i])) * 0x7fff, true);
   return new Blob([buf], { type: "audio/wav" });
 }
+// Open the model connection while the owner is still typing or about to speak.
+function warm() {
+  const n = Date.now();
+  if (n - (S.warmAt || 0) < 20000) return;
+  S.warmAt = n;
+  api("/api/warm", "POST").catch(() => {});
+}
+$("ask").addEventListener("focus", warm);
+$("ask").addEventListener("input", warm);
 async function startMic() {
   if (S.rec) return stopMic(true);
+  warm();
   if (!S.state?.role_labels?.stt) { toast("Add an OpenAI, Groq, Gemini or Mistral key in Models to talk to Jarvis."); return; }
   if (S.state.live_voice) return startLive();
   return startUpload();
@@ -424,6 +434,7 @@ function settingsRender() {
   const num = (id, key) => { const el = $(id); if (document.activeElement !== el) el.value = s[key]; el.onchange = () => saveSettings({ [key]: Number(el.value) }); };
   num("max-turns", "max_turns"); num("max-seconds", "max_seconds"); num("cost-warn", "cost_warn_usd"); num("cost-cap", "cost_cap_usd"); num("image-edge", "image_edge");
   $("show-jarvis").checked = s.show_jarvis_to_model; $("show-jarvis").onchange = (e) => saveSettings({ show_jarvis_to_model: e.target.checked });
+  $("fast-mode").checked = s.fast_mode; $("fast-mode").onchange = (e) => saveSettings({ fast_mode: e.target.checked });
   $("speak-replies").checked = s.speak_replies; $("speak-replies").onchange = (e) => saveSettings({ speak_replies: e.target.checked });
   $("voice-help").textContent = st.role_labels.tts ? `Spoken with ${st.role_labels.tts.model}.` : "Needs an OpenAI key; replies show as text until then.";
   const c = st.cost;

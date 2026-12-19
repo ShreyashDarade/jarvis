@@ -10,7 +10,8 @@ use tokio::sync::mpsc::Sender;
 #[derive(Debug)]
 pub enum Ev {
     Text(String),
-    Usage { input: u64, cached: u64, output: u64 },
+    /// `fast`: the provider confirmed Fast mode (priority processing), billed at its Fast rate.
+    Usage { input: u64, cached: u64, output: u64, fast: bool },
     Stop(String),
 }
 
@@ -22,6 +23,8 @@ pub struct Req<'a> {
     pub text: &'a str,
     pub images: &'a [String],
     pub max_tokens: u32,
+    /// Ask for the provider's low-latency tier (OpenAI Fast mode) when it has one.
+    pub fast: bool,
 }
 
 /// Optional request fields. A 400 that mentions one of them is retried once without them.
@@ -30,6 +33,8 @@ struct Opts {
     extras: bool,
     /// OpenAI reasoning effort: "none" first (fastest first token), "low" if a model refuses it.
     effort: &'static str,
+    /// OpenAI Fast mode (service_tier "priority"); dropped if the model refuses it.
+    fast: bool,
 }
 
 fn openai_body(r: &Req, o: Opts) -> Value {
@@ -55,6 +60,9 @@ fn openai_body(r: &Req, o: Opts) -> Value {
         }
         if reasoning {
             b["reasoning_effort"] = json!(o.effort);
+        }
+        if o.fast && r.spec.id == "openai" {
+            b["service_tier"] = json!("priority");
         }
         if r.spec.id == "openrouter" {
             b["reasoning"] = json!({ "enabled": false });
@@ -141,7 +149,7 @@ pub fn is_account_error(msg: &str) -> bool {
 /// role is assigned, so a key that lists models but cannot pay is found before a task needs it.
 pub async fn probe(http: &reqwest::Client, spec: &'static Spec, key: Option<String>, model: &ModelInfo) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    let req = Req { spec, key, model, system: "Reply with OK.", text: "OK?", images: &[], max_tokens: 16 };
+    let req = Req { spec, key, model, system: "Reply with OK.", text: "OK?", images: &[], max_tokens: 16, fast: false };
     let call = stream(http, req, tx);
     let drain = async { while rx.recv().await.is_some() {} };
     let (res, _) = tokio::join!(call, drain);
@@ -150,7 +158,7 @@ pub async fn probe(http: &reqwest::Client, spec: &'static Spec, key: Option<Stri
 
 /// Streams one reply into `tx`. Returns when the reply ends or `tx` is dropped by the caller.
 pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Result<()> {
-    let mut opts = Opts { extras: true, effort: "none" };
+    let mut opts = Opts { extras: true, effort: "none", fast: r.fast };
     let resp = loop {
         let resp = request(http, &r, opts).send().await.map_err(|e| anyhow!("{}: {}", r.spec.name, short_err(&e)))?;
         if resp.status().is_success() {
@@ -159,6 +167,11 @@ pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Resul
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         let account = body.contains("credit balance") || body.contains("billing");
+        if status == 400 && opts.fast && !account && body.contains("service_tier") {
+            crate::util::info("model", format!("{} has no Fast mode; using the standard tier", r.model.id));
+            opts.fast = false;
+            continue;
+        }
         if status == 400 && opts.extras && !account && opts.effort == "none" && body.contains("reasoning_effort") {
             crate::util::info("model", format!("{} does not take reasoning_effort none; using low", r.model.id));
             opts.effort = "low";
@@ -174,6 +187,7 @@ pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Resul
     let mut bytes = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let (mut usage_in, mut usage_cached, mut usage_out) = (0u64, 0u64, 0u64);
+    let mut tier_fast = false;
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| anyhow!("stream broke: {}", short_err(&e)))?;
         buf.extend_from_slice(&chunk);
@@ -222,6 +236,9 @@ pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Resul
                     }
                 }
                 Kind::OpenAi | Kind::Ollama => {
+                    if let Some(t) = v.get("service_tier").and_then(Value::as_str) {
+                        tier_fast = matches!(t, "priority" | "fast");
+                    }
                     if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                         text = t.to_string();
                     }
@@ -242,6 +259,6 @@ pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Resul
     }
     // Anthropic reports fresh and cached input separately; the others include cached in the total.
     let fresh = if r.spec.kind == Kind::Anthropic { usage_in } else { usage_in.saturating_sub(usage_cached) };
-    let _ = tx.send(Ev::Usage { input: fresh, cached: usage_cached, output: usage_out }).await;
+    let _ = tx.send(Ev::Usage { input: fresh, cached: usage_cached, output: usage_out, fast: tier_fast }).await;
     Ok(())
 }

@@ -82,6 +82,8 @@ pub struct Settings {
     pub custom_instructions: String,
     pub notes: Vec<String>,
     pub image_edge: u32,
+    /// OpenAI Fast mode for the acting model: a faster first reply at twice the token price.
+    pub fast_mode: bool,
 }
 
 impl Default for Settings {
@@ -104,6 +106,7 @@ impl Default for Settings {
             custom_instructions: String::new(),
             notes: Vec::new(),
             image_edge: 1280,
+            fast_mode: true,
         }
     }
 }
