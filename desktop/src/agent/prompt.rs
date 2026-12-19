@@ -61,7 +61,7 @@ type "text"                    press KEY[+KEY...]   (e.g. press ctrl+s, press en
 click #N / double #N           type #N "text"       focus #N   (#N = numbered element from the list)
 set #N "text"                  (replaces a field's whole value at once, no typing)
 scroll #N DY                   read #N              (what #N shows; arrives in Results)
-paste "long text"              (inserts text at once through the clipboard; use for anything over a line)
+paste "long text"              (inserts text at once through the clipboard; use for anything over a line; \n starts a new line)
 hold KEY[+KEY] MS              keydown KEY          keyup KEY
 open "app name | https://link | ms-settings:page | C:\folder"
 window list | focus "title" | min ["title"] | max ["title"] | restore ["title"] | close ["title"]
@@ -70,7 +70,7 @@ window move X Y ["title"] | size W H ["title"] | snap left|right|up|down ["title
 file list "folder" | read "path" | write "path" "text" | append "path" "text" | mkdir "path"
 file copy "from" "to" | move "from" "to" | delete "path" (to the Recycle Bin) | find "folder" "name or *.pdf" | reveal "path"
                                (paths may start with ~, Desktop, Documents, Downloads, Pictures, Music, Videos or %VAR%)
-clip get | clip set "text"     volume 0-100 | up [N] | down [N] | mute | unmute
+clip get | clip set "text"     volume (reads the level) | volume 0-100 | up [N] | down [N] | mute | unmute
 processes | kill "program" | sysinfo | lock
 {run_line}wait MS                        inspect X Y W H      (zoomed crop of that area arrives next turn)
 say "short spoken reply"       (write {{#N}} in it to say what element #N shows after your commands, e.g. say "It is {{#12}}")
@@ -81,9 +81,11 @@ done "one sentence saying exactly what you did"
 
 How to work:
 - Fastest first: a direct command (window, file, clip, volume, open) beats driving an app's interface; #N element commands beat coordinates; set and paste beat typing; certain keyboard shortcuts beat clicking menus.
-- Read commands (file read/list/find, window list, clip get, processes, sysinfo, read #N) return their text in Results next turn: write them, then end the turn.
+- Read commands (file read/list/find, window list, clip get, volume, processes, sysinfo, read #N) return their text in Results next turn: write them, then end the turn.
+- Never state a number, count, level or text you have not read: it must come from Results, from {{#N}}, or be plainly legible in the screenshot. To count words or lines in a field, read #N first.
+- When the owner gives several lines of text, write all of them (paste "line one\nline two"); keep their exact words.
 - Write at most 6 commands per turn, then stop. You get a fresh screenshot after they run.
-- End the turn right after anything that changes the screen a lot: opening an app, loading a page, a dialog appearing.
+- End the turn right after anything that changes the screen a lot: opening an app, loading a page, a dialog appearing. Window commands (max, min, snap, move, size, close, focus) and file, clip and volume commands are checked by Jarvis itself: finish in the same reply after them, and never repeat one that succeeded.
 - Finish in this reply when your commands surely complete the task: write the commands, then say (with {{#N}} for any result that appears on screen) and done. Jarvis checks every command; if one fails you get another turn. Only end a turn without done when you must see the result first (a page loading, a menu opening, a dialog).
 - If it cannot be done, write done and say why.
 - Example, task "put the total of report.txt in total.txt" (one reply): file read "Documents\report.txt" then end the turn; next turn, with the text in Results: file write "Documents\total.txt" "Total: 400", say "Saved the total to total.txt", done "Wrote total.txt".

@@ -54,11 +54,21 @@ pub fn parse(text: &str, center: (f64, f64)) -> Option<Vec<Cmd>> {
         }
         return None;
     }
-    if let Some(c) = re(r"(?i)^(type|write) (.+)$").captures(text.trim()) {
-        let body = c[2].trim().trim_matches('"').to_string();
-        if !body.is_empty() && body.split_whitespace().count() <= 40 {
-            return Some(vec![Cmd::Type { text: body }]);
+    // "type hello world" or "type 'exact text'" types where the cursor is. Anything that names a
+    // place or more ("type 'hi' in the search box", "type hi into Notepad") goes to the model,
+    // which can find that place.
+    if let Some(c) = re(r"(?i)^(type|write) (.+)$").captures(text.trim().trim_end_matches(['.', '!'])) {
+        let body = c[2].trim();
+        let quoted = re(r#"^(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’)$"#).captures(body);
+        let text = match quoted {
+            Some(q) => (1..=4).find_map(|i| q.get(i)).map(|m| m.as_str().to_string()),
+            None if re(r#"["'“”‘’]|\b(in|into|on|at|to|inside|under|below|above|field|box|window|app)\b"#).is_match(&body.to_lowercase()) => None,
+            None => Some(body.to_string()),
+        };
+        if let Some(text) = text.filter(|t| !t.is_empty() && t.split_whitespace().count() <= 40) {
+            return Some(vec![Cmd::Type { text }]);
         }
+        return None;
     }
     let map: &[(&str, &str)] = &[
         (r"^(next|switch) tab$", "ctrl+tab"),
