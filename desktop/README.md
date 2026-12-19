@@ -102,6 +102,12 @@ video agent. A connection is opened ahead of each task. On six of the bench task
 times but slower and dearer than the step loop: 2.5–4.5 s per task against 1.4–2.2 s, and $0.118
 against $0.023. It stays off by default.
 
+## How complete it is
+
+Of the 172 planned features, 152 are done, 12 are partly done and 3 are missing (5 do not apply to
+this design): 94.6%. Each feature, with the code that implements it, is in
+[../FEATURE_STATUS.md](../FEATURE_STATUS.md).
+
 ## Safety
 
 - Always refused:
@@ -140,6 +146,60 @@ Everything lives in `%LOCALAPPDATA%\Jarvis\` (set `JARVIS_DATA_DIR` to use anoth
 Typed text and command text are logged by length only, and anything shaped like an API key is cut
 out of every log line.
 
+## What it is built with
+
+Versions as built and tested for this release (19 December 2026, Windows 11 build 26300).
+
+**Toolchain and runtime**
+
+| | Version |
+|---|---|
+| Rust / Cargo | 1.100.0 (edition 2021), release profile: opt-level 3, thin LTO, strip, panic=abort |
+| Windows SDK resource compiler (icon, version info) | 10.0.26100.0 |
+| Microsoft Edge WebView2 runtime (the window) | 159.0.4402.55 tested; 100 or newer required |
+| Python (only for `bench/bench.py`) | 3.11 with `websockets` 15.0.1 |
+
+**Rust crates** (from `Cargo.lock`)
+
+| Crate | Version | Used for |
+|---|---|---|
+| tokio | 1.54.2 | async runtime |
+| axum / hyper | 0.8.9 / 1.13.1 | local HTTP and WebSocket API for the window |
+| reqwest / rustls | 0.12.28 / 0.23.49 | HTTPS calls to model providers (TLS in Rust, no OpenSSL) |
+| tokio-tungstenite | 0.26.2 | WebSockets to OpenAI (Responses, Realtime, live transcription) |
+| wry / tao / webview2-com | 0.50.5 / 0.32.8 / 0.36.0 | the window (WebView2) and its event loop |
+| windows | 0.61.3 | every Windows API below |
+| serde / serde_json | 1.0.230 / 1.0.157 | settings, API messages |
+| image / tiny-skia / fontdue | 0.25.10 / 0.11.4 / 0.9.5 | JPEG screenshots, the on-screen overlay and its text |
+| regex / parking_lot / futures-util / anyhow / base64 / rand | 1.13.2 / 0.12.5 / 0.3.34 / 1.0.105 / 0.22.1 / 0.8.8 | |
+| sha2 | 0.10.9 | install copy check and update verification |
+| winresource (build only) | 0.1.34 | embeds the icon and version details |
+
+**Windows APIs** (through the `windows` crate; nothing extra to install): UI Automation
+(`IUIAutomation`, cached tree reads and patterns), `SendInput`, low-level keyboard and mouse hooks,
+GDI screen copy, DWM, `Windows.Media.Ocr` (text recognition), SAPI 5.4 in-process recogniser
+(on-device speech recognition), `Windows.Media.SpeechSynthesis` (Windows voices), WASAPI loopback
+(the PC's sound), DPAPI (key encryption), Job Objects with a low-integrity token (the code sandbox),
+`Shell_NotifyIcon` (tray), `IShellLink` and the registry (install, start with Windows).
+
+**Model APIs** (all chosen at run time from what your key lists; these are the defaults with an OpenAI key)
+
+| Role | Default model | API |
+|---|---|---|
+| Acts | `gpt-6.1-terra` (Fast mode) | Responses API over WebSocket (`wss://api.openai.com/v1/responses`), HTTP Chat Completions as fallback |
+| Backup | `gpt-6.2-sol` | same |
+| Checks (done, risky steps) | `gpt-5.4-nano` | Chat Completions |
+| Hears you | `gpt-4o-mini-transcribe` | Realtime transcription WebSocket (`/v1/realtime?intent=transcription`), `/v1/audio/transcriptions` |
+| Speaks | `gpt-4o-mini-tts` | `/v1/audio/speech` |
+| Live session (beta) | `gpt-realtime-2.1` | Realtime WebSocket |
+
+Other providers use their own APIs: Anthropic Messages (`anthropic-version: 2023-06-01`), Gemini
+`streamGenerateContent` (v1beta), and the OpenAI-compatible Chat Completions of OpenRouter, Groq,
+xAI, Mistral, DeepSeek, Ollama and LM Studio. MCP: protocol version 2025-06-18 over HTTP and stdio.
+
+Fonts: Outfit and DM Mono (SIL Open Font License 1.1). Release files: CycloneDX 1.5 SBOM listing all
+419 components with licences (`sbom.cdx.json`).
+
 ## Build and release
 
 ```
@@ -153,5 +213,4 @@ python bench\bench.py fast                 # the repeatable speed test (see the 
 in-app updater (Settings > Updates) installs a new version only when its SHA-256 matches the one
 published with it.
 
-Recent stable Rust on Windows (built with 1.100). The interface (`ui/`) and fonts are compiled into the exe.
-Fonts: Outfit and DM Mono, both under the SIL Open Font License 1.1.
+The interface (`ui/`) and fonts are compiled into the exe.
