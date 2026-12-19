@@ -16,7 +16,7 @@ class DelegateTask:
         },
         "required": ["role", "task"],
     }
-    risk = Risk.READ  # the agent's own tool calls still go through approval
+    risk = Risk.READ  # the agent's own tool calls still go through the safety gate
 
     def __init__(self, catalog: AgentCatalog, runner: AgentRunner):
         self._catalog, self._runner = catalog, runner

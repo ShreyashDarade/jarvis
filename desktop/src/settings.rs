@@ -1,0 +1,195 @@
+//! Settings and provider keys, stored in `%LOCALAPPDATA%\Jarvis`.
+//!
+//! RULE (one-time permissions): every permission Jarvis needs is decided exactly once, on the
+//! first-run setup screen, and recorded here as `setup` plus `policy`. After that Jarvis never asks
+//! again: no approval prompt for any command, task, window or cost. Whatever the policy disallows is
+//! skipped and logged. Running setup again (Safety > Run setup again) is the only way to change it.
+//! Hard denials (destructive commands, password managers, shells, UAC) are safety rules, not
+//! permissions, and always apply.
+use crate::util::data_dir;
+use crate::win::dpapi;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Acts within the policy chosen at setup.
+    Auto,
+    /// Never acts: answers, points and draws.
+    Guide,
+    /// Plans and reports; posts nothing.
+    DryRun,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Speed {
+    Deliberate,
+    Balanced,
+    Fast,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RoleChoice {
+    pub provider: String,
+    pub model: String,
+}
+
+/// What Jarvis may do, chosen once at setup.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[serde(default)]
+pub struct Policy {
+    /// Send, delete, pay, install, close windows and tabs.
+    pub allow_consequential: bool,
+    /// Run PowerShell commands the model writes.
+    pub allow_commands: bool,
+    /// Send screenshots of windows whose titles look like they hold secrets.
+    pub send_sensitive_windows: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self { allow_consequential: true, allow_commands: false, send_sensitive_windows: false }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SetupGrant {
+    pub granted_at: u64,
+    pub user: String,
+    pub scopes: Vec<String>,
+    pub version: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub setup: Option<SetupGrant>,
+    pub mode: Mode,
+    pub policy: Policy,
+    pub speed: Speed,
+    pub actor: Option<RoleChoice>,
+    pub fallback: Option<RoleChoice>,
+    pub stt: Option<RoleChoice>,
+    pub tts: Option<RoleChoice>,
+    pub speak_replies: bool,
+    pub max_turns: u32,
+    pub max_seconds: u32,
+    pub show_jarvis_to_model: bool,
+    pub cost_warn_usd: f64,
+    pub cost_cap_usd: f64,
+    pub custom_instructions: String,
+    pub notes: Vec<String>,
+    pub image_edge: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            setup: None,
+            mode: Mode::Auto,
+            policy: Policy::default(),
+            speed: Speed::Balanced,
+            actor: None,
+            fallback: None,
+            stt: None,
+            tts: None,
+            speak_replies: true,
+            max_turns: 12,
+            max_seconds: 240,
+            show_jarvis_to_model: false,
+            cost_warn_usd: 0.50,
+            cost_cap_usd: 2.00,
+            custom_instructions: String::new(),
+            notes: Vec::new(),
+            image_edge: 1280,
+        }
+    }
+}
+
+pub const MAX_NOTES: usize = 30;
+pub const MAX_NOTE_CHARS: usize = 240;
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = data_dir().join("settings.json");
+        match std::fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                crate::util::error("settings", format!("settings unreadable, using defaults: {e}"));
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+    pub fn save(&self) {
+        let path = data_dir().join("settings.json");
+        let tmp = data_dir().join("settings.json.tmp");
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+/// Where a key came from. Environment keys are used but never written to disk.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    Saved,
+    Environment,
+}
+
+#[derive(Clone, Debug)]
+pub struct Key {
+    pub value: String,
+    pub source: KeySource,
+}
+
+#[derive(Default)]
+pub struct Keys {
+    pub map: BTreeMap<String, Key>,
+}
+
+impl Keys {
+    /// Saved keys (DPAPI, this Windows user only) override environment variables.
+    pub fn load() -> Self {
+        let mut map = BTreeMap::new();
+        for spec in crate::providers::SPECS {
+            for var in spec.env {
+                if let Ok(v) = std::env::var(var) {
+                    let v = v.trim().to_string();
+                    if !v.is_empty() {
+                        map.insert(spec.id.to_string(), Key { value: v, source: KeySource::Environment });
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(blob) = std::fs::read(data_dir().join("keys.bin")) {
+            match dpapi::unprotect(&blob).and_then(|b| Ok(serde_json::from_slice::<BTreeMap<String, String>>(&b)?)) {
+                Ok(saved) => {
+                    for (k, v) in saved {
+                        map.insert(k, Key { value: v, source: KeySource::Saved });
+                    }
+                }
+                Err(e) => crate::util::error("keys", format!("saved keys unreadable: {e}")),
+            }
+        }
+        Self { map }
+    }
+    pub fn persist(&self) {
+        let saved: BTreeMap<&String, &String> =
+            self.map.iter().filter(|(_, k)| k.source == KeySource::Saved).map(|(p, k)| (p, &k.value)).collect();
+        match serde_json::to_vec(&saved).map_err(anyhow::Error::from).and_then(|b| dpapi::protect(&b)) {
+            Ok(blob) => {
+                let _ = std::fs::write(data_dir().join("keys.bin"), blob);
+            }
+            Err(e) => crate::util::error("keys", format!("could not save keys: {e}")),
+        }
+    }
+    pub fn get(&self, provider: &str) -> Option<String> {
+        self.map.get(provider).map(|k| k.value.clone())
+    }
+}

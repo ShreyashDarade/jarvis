@@ -3,9 +3,10 @@
 This is intentionally not a general desktop-control API.  The model can only
 inspect the foreground window, then click, type or press ordinary app keys in
 that exact window using the opaque handle and process id returned by the
-inspection.  Every UI action asks for approval, can never be pre-approved, and
-is rejected if the window disappeared, changed process, changed title, is a
-command shell or system dialog, or cannot be made foreground.
+inspection.  Every UI action is rejected if the window disappeared, changed
+process, changed title, is a command shell or system dialog, or cannot be made
+foreground.  What Jarvis may do is decided once at setup (see policy/safety.py);
+it never asks per action.
 """
 from __future__ import annotations
 
@@ -60,7 +61,7 @@ BLOCKED_PROCESSES = frozenset({
     "mshta.exe", "regedit.exe", "mmc.exe", "taskmgr.exe", "consent.exe", "securityhealthsystray.exe",
 })
 
-# Shortcuts that leave the approved window or reach into the system rather than the app.
+# Shortcuts that leave the target window or reach into the system rather than the app.
 BLOCKED_COMBOS = frozenset({
     ("tab", frozenset({"alt"})), ("tab", frozenset({"alt", "shift"})), ("escape", frozenset({"alt"})),
     ("escape", frozenset({"ctrl"})), ("escape", frozenset({"ctrl", "shift"})),
@@ -104,7 +105,7 @@ def match_window(query: str, windows: list["Window"], minimum: float = WINDOW_MA
 
 def invalid_text_reason(text: str) -> str | None:
     """Typed text must be plain characters. New lines, tabs and other control characters could act as Enter
-    or other keys; submitting is a separate, separately approved key press."""
+    or other keys; submitting is a separate key press."""
     for ch in text:
         if unicodedata.category(ch) in {"Cc", "Zl", "Zp"}:
             return ("text may not contain new lines, tabs or other control characters; "
@@ -148,6 +149,7 @@ class Win32Desktop:
         u.GetForegroundWindow.restype, u.GetForegroundWindow.argtypes = w.HWND, []
         u.IsWindow.restype, u.IsWindow.argtypes = w.BOOL, [w.HWND]
         u.IsWindowVisible.restype, u.IsWindowVisible.argtypes = w.BOOL, [w.HWND]
+        u.IsIconic.restype, u.IsIconic.argtypes = w.BOOL, [w.HWND]
         u.GetWindowThreadProcessId.restype = w.DWORD
         u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
         u.GetWindowTextLengthW.restype, u.GetWindowTextLengthW.argtypes = ctypes.c_int, [w.HWND]
@@ -218,7 +220,8 @@ class Win32Desktop:
         def _enum(hwnd: int, _: int) -> bool:
             if self.user32.IsWindow(hwnd) and self.user32.IsWindowVisible(hwnd):
                 w = self._window(hwnd)
-                if w and w.title and w.title != "(untitled)" and w.client_width > 50 and w.client_height > 50:
+                minimized = bool(self.user32.IsIconic(hwnd))   # a minimized window has no client area but can be restored
+                if w and w.title and w.title != "(untitled)" and (minimized or (w.client_width > 50 and w.client_height > 50)):
                     windows.append(w)
             return True
         cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -299,7 +302,7 @@ class Win32Desktop:
         self._send(events)
 
     def press_key(self, window: Window, key_code: int, modifier_codes: list[int]) -> None:
-        """Send one ordinary app key or shortcut. The caller has already focused the approved window."""
+        """Send one ordinary app key or shortcut. The caller has already focused the target window."""
         events = [(code, 0, 0) for code in modifier_codes]
         events += [(key_code, 0, 0), (key_code, 0, KEYEVENTF_KEYUP)]
         events += [(code, 0, KEYEVENTF_KEYUP) for code in reversed(modifier_codes)]
@@ -402,8 +405,6 @@ class Win32Desktop:
 
 
 class _WindowTool:
-    always_approve = True
-
     def __init__(self, desktop: Desktop):
         self._desktop = desktop
 
@@ -419,7 +420,7 @@ class _WindowTool:
                           "error": f"input into {window.process_name} is not allowed (command shells and system "
                                    "dialogs are off limits); tell the user"}
         if not desktop.activate(window):
-            return None, {"ok": False, "error": "could not focus the approved target window; no input was sent"}
+            return None, {"ok": False, "error": "could not focus the target window; no input was sent"}
         # Re-read after focus to prevent handle reuse or a focus race.
         current = desktop.foreground()
         if not current or current.window_id != window.window_id:
@@ -584,7 +585,7 @@ class ClickInWindow(_WindowTool):
             except (KeyError, TypeError, ValueError):
                 return {"ok": False, "error": "give x and y as integers, or give find_text instead"}
         if not (0 <= x < window.client_width and 0 <= y < window.client_height):
-            return {"ok": False, "error": "coordinate is outside the approved target window"}
+            return {"ok": False, "error": "coordinate is outside the target window"}
         self._desktop.click(window, x, y)
         label = f" matching “{find_text}”" if find_text else ""
         return {"ok": True, "clicked": {"window_id": window.window_id, "x": x, "y": y, "matched_text": find_text or None},
@@ -657,7 +658,7 @@ class TypeInWindow(_WindowTool):
 class PressKeyInWindow(_WindowTool):
     name = "press_key_in_window"
     description = ("Press one app key or app shortcut in a previously inspected Windows app, such as Enter to "
-                   "submit text or Ctrl+N to create a new conversation. Every press needs its own approval. "
+                   "submit text or Ctrl+N to create a new conversation. "
                    "Windows-key and system shortcuts (Alt+Tab, Ctrl+Esc, Ctrl+Shift+Esc) are not supported.")
     parameters = {"type": "object", "properties": {"window_id": {"type": "string"}, "window_title": {"type": "string"},
         "key": {"type": "string", "description": "Enter, Tab, Escape, arrows, Home, End, PageUp, PageDown, F1-F12, A-Z, or 0-9"},

@@ -17,19 +17,6 @@
       <p>AI voice assistant</p>
     </div>
 
-    <div id="perm-banner" class="perm-banner" hidden role="status">
-      <span class="dot" aria-hidden="true"></span>
-      <span id="perm-text">Pre-approved for this session</span>
-      <span id="perm-timer" class="mono"></span>
-      <button id="revoke" class="btn small" type="button">Ask me again</button>
-    </div>
-
-    <div id="autonomous-banner" class="perm-banner danger-banner" hidden role="status">
-      <span class="dot danger-dot" aria-hidden="true"></span>
-      <span id="autonomous-banner-text">⚡ AUTONOMOUS MODE: All actions auto-approved (Signed)</span>
-      <button id="revoke-auto" class="btn small btn-red" type="button">Exit Auto</button>
-    </div>
-
     <div class="kill-wrap">
       <button id="kill" class="btn danger" type="button" aria-describedby="kill-hint">Kill switch</button>
       <span id="kill-hint" class="kbd-hint"><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>K</kbd> works anywhere</span>
@@ -38,78 +25,26 @@
 
   <main class="stage">
     <aside id="controls" class="panel" aria-labelledby="access-title">
-      <fieldset id="modes">
-        <legend id="access-title">Access level</legend>
-        <label class="choice">
-          <input type="radio" name="mode" value="1" checked>
-          <span><strong>Ask before every action</strong><small>Safest. You approve everything.</small></span>
-        </label>
-        <label class="choice">
-          <input type="radio" name="mode" value="2">
-          <span><strong>Ask before changes</strong><small>Reads run automatically; opening apps, writing files and running code ask first.</small></span>
-        </label>
-        <label class="choice choice-danger" id="mode-3-label">
-          <input type="radio" name="mode" value="3" id="mode-3-radio">
-          <span><strong class="text-danger">⚡ Autonomous (Auto-Approved)</strong><small>Execute in one seamless flow. Auto-approves all actions per signed agreement.</small></span>
-        </label>
-      </fieldset>
-
-      <div id="disclaimer-card" class="disclaimer-box" role="region" aria-labelledby="disclaimer-title">
-        <div class="disclaimer-header">
-          <span class="warning-icon" aria-hidden="true">⚠️</span>
-          <h3 id="disclaimer-title">Autonomous Control Agreement</h3>
-        </div>
-        <p class="disclaimer-desc">Gives all permissions as auto-approved so Jarvis executes multi-step tasks in one continuous flow without asking for approval on each step.</p>
-
-        <div class="disclaimer-details">
-          <div class="disclaimer-can">
-            <strong>What Jarvis CAN do:</strong>
-            <ul>
-              <li>Open desktop apps (Claude, VS Code, Notepad) and web pages</li>
-              <li>Focus app windows and inspect UI elements</li>
-              <li>Read screen text, buttons, and coordinates via OCR</li>
-              <li>Type text, click controls, and press Enter to submit prompts</li>
-              <li>Run host shell commands & read/write workspace or system files</li>
-              <li>Execute complete multi-step tasks in <strong>one single flow</strong></li>
-            </ul>
-          </div>
-          <div class="disclaimer-cannot">
-            <strong>What Jarvis CANNOT do:</strong>
-            <ul>
-              <li>Bypass Windows User Account Control (UAC) admin prompts</li>
-              <li>Operate when Kill Switch (<kbd>Ctrl+Alt+K</kbd>) is triggered</li>
-              <li>Access encrypted Windows credentials</li>
-            </ul>
-          </div>
-        </div>
-
-        <div id="agreement-section" class="agreement-section">
-          <label class="check agreement-check">
-            <input type="checkbox" id="agree-terms">
-            <span>I accept the terms and authorize Jarvis to perform autonomous desktop actions without per-step approvals.</span>
-          </label>
-          <div class="signature-row" id="signature-input-row">
-            <input type="text" id="signer-name" placeholder="Full name / digital signature" autocomplete="off">
-            <button type="button" id="sign-agree-btn" class="btn btn-red small" disabled>Sign & Enable</button>
-          </div>
-          <div id="agreement-signed-badge" class="signed-badge" hidden>
-            <span>✓ Signed by <strong id="signed-by-name">User</strong> · Full Auto Mode Active</span>
-            <button type="button" id="revoke-agreement-btn" class="linkish text-muted">Revoke</button>
-          </div>
-        </div>
+      <div class="box" aria-labelledby="policy-title">
+        <h3 id="policy-title">What Jarvis may do</h3>
+        <ul id="policy-chips" class="policy-chips" aria-label="The policy you chose at setup">
+          <li data-policy="allow_consequential" data-on="no">Send, delete, close</li>
+          <li data-policy="allow_commands" data-on="no">Shell commands</li>
+          <li data-policy="allow_code" data-on="no">Sandboxed code</li>
+          <li data-policy="allow_screen" data-on="no">Read screen</li>
+        </ul>
+        <p class="hint">Chosen once at setup. Jarvis never asks again; anything not allowed is skipped and logged.</p>
+        <button id="rerun-setup" class="btn small" type="button">Run setup again</button>
       </div>
 
-      <fieldset id="grants">
-        <legend>Allow once for this session</legend>
-        <button id="select-all" class="btn small" type="button">Select all of these</button>
-        <p class="hint">Pre-approve these so Jarvis stops asking. Expires after 1 hour, when you end the session, or when you press the kill switch. You can change it at any time.</p>
-        <label class="check"><input type="checkbox" data-tools="open_app,find_apps"> <span>Open apps</span></label>
-        <label class="check"><input type="checkbox" data-tools="open_url"> <span>Open web pages</span></label>
-        <label class="check"><input type="checkbox" data-tools="list_files,read_file,system_info,read_system_file"> <span>Read files and system info</span></label>
-        <label class="check"><input type="checkbox" data-tools="write_file,write_system_file"> <span>Write files in workspace & system</span></label>
-        <label class="check"><input type="checkbox" data-tools="inspect_active_window,focus_window,read_screen,click_in_window,type_in_window,press_key_in_window"> <span>Type, click & press keys in apps</span></label>
-        <label class="check"><input type="checkbox" data-tools="run_shell_command"> <span>Run shell commands</span></label>
-        <p class="hint">In Mode 1 or 2, unselected actions require confirmation. In Mode 3, all actions are auto-approved per agreement.</p>
+      <fieldset id="models" class="models">
+        <legend>Models (live from your providers)</legend>
+        <div class="field"><label for="model-voice">Voice model</label><select id="model-voice" disabled><option>Loading…</option></select></div>
+        <div class="field"><label for="model-backend">Agent model</label><select id="model-backend" disabled><option>Loading…</option></select></div>
+        <div class="field"><label for="model-code">Code model</label><select id="model-code" disabled><option>Loading…</option></select></div>
+        <button id="refresh-models" class="btn small" type="button">Refresh models</button>
+        <p id="provider-status" class="hint" role="status"></p>
+        <p id="model-problems" class="hint" data-tone="warn" role="status" hidden></p>
         <p id="sandbox-status" class="hint" role="status" hidden></p>
         <p id="windows-ui-status" class="hint" role="status" hidden></p>
       </fieldset>
@@ -118,7 +53,7 @@
         <button id="start" class="btn primary" type="button">Start talking</button>
         <button id="end" class="btn" type="button" hidden>End session</button>
       </div>
-      <p class="hint">Use headphones. Approvals are clicked here, never given by voice.</p>
+      <p class="hint">Use headphones. There are no approval prompts: your one-time setup decides what is allowed.</p>
     </aside>
 
     <section class="core" aria-label="Assistant status">
@@ -149,7 +84,27 @@
     </aside>
   </main>
 
-  <section id="approvals" class="approvals" role="alert" aria-label="Approval requests"></section>
+  <div id="setup" class="setup-backdrop" hidden>
+    <form class="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title" id="setup-form">
+      <h2 id="setup-title">One-time setup</h2>
+      <p class="lead">Choose what Jarvis may do. You decide once, here. After this Jarvis never asks again: whatever you leave off is skipped and logged. Run setup again, in the left panel, is the only way to change it.</p>
+      <div class="options">
+        <label class="option"><input type="checkbox" name="allow_consequential" checked>
+          <span><strong>Consequential actions</strong><small>Send messages, delete files (to the Recycle Bin), close windows and tabs, install, overwrite files.</small></span></label>
+        <label class="option"><input type="checkbox" name="allow_commands">
+          <span><strong>Shell commands</strong><small>Run PowerShell commands Jarvis writes, on this PC.</small></span></label>
+        <label class="option"><input type="checkbox" name="allow_code" checked>
+          <span><strong>Sandboxed code</strong><small>Run Python Jarvis writes inside a locked-down Docker container (no network). Needs Docker Desktop.</small></span></label>
+        <label class="option"><input type="checkbox" name="allow_screen" checked>
+          <span><strong>Screen reading</strong><small>Read text and buttons in windows (OCR) and the clipboard, so Jarvis can find what to click.</small></span></label>
+      </div>
+      <p class="always"><strong>Always refused, whatever you choose:</strong> destructive commands (format, shutdown, recursive deletes, registry deletes), input into shells, password managers and system dialogs, credential files, and changes to Windows or program folders.</p>
+      <div class="buttons">
+        <button id="setup-cancel" class="btn" type="button" hidden>Cancel</button>
+        <button id="setup-save" class="btn primary" type="submit">Save and continue</button>
+      </div>
+    </form>
+  </div>
 
   <script>window.JARVIS_TOKEN = "__TOKEN__";</script>
   <script type="module" src="/static/js/main.js"></script>

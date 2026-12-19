@@ -3,6 +3,7 @@ package killswitch
 
 import (
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -20,6 +21,7 @@ type Switch struct {
 	audit    Auditor
 	exit     func(code int)
 	once     sync.Once
+	Log      *slog.Logger // optional
 }
 
 func New(audit Auditor, exit func(int), stoppers ...Stopper) *Switch {
@@ -30,6 +32,9 @@ func New(audit Auditor, exit func(int), stoppers ...Stopper) *Switch {
 func (s *Switch) Trigger(reason string, delay time.Duration) {
 	s.once.Do(func() {
 		s.audit.Record("kill", map[string]any{"reason": reason})
+		if s.Log != nil {
+			s.Log.Warn("kill switch fired", "reason", reason)
+		}
 		for _, st := range s.stoppers {
 			_ = st.Stop()
 		}

@@ -1,0 +1,129 @@
+//! Streaming speech-to-text: the window sends microphone audio (24 kHz 16-bit mono PCM) over its
+//! WebSocket while the owner talks; this relays it to OpenAI's realtime transcription session.
+//! The server detects the end of each utterance, so the final words arrive about 0.4 s after the
+//! owner stops talking, and the task starts at once. Partial words are shown as they come.
+use crate::app::App;
+use crate::util::{clip, info, warn};
+use anyhow::{anyhow, Result};
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+/// Models the realtime transcription session accepts.
+pub fn supports(provider: &str, model: &str) -> bool {
+    provider == "openai" && (model.contains("transcribe") || model == "whisper-1")
+}
+
+/// Spoken words that stop the running task instead of starting a new one.
+fn is_stop(text: &str) -> bool {
+    let t: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    matches!(t.trim(), "stop" | "stop it" | "stop now" | "cancel" | "cancel that" | "jarvis stop" | "stop jarvis" | "abort" | "halt" | "never mind" | "nevermind")
+}
+
+/// Opens a session and returns the sender for audio frames. Dropping the sender ends it.
+pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Sender<Vec<u8>>> {
+    let t0 = std::time::Instant::now();
+    let mut req = "wss://api.openai.com/v1/realtime?intent=transcription".into_client_request()?;
+    req.headers_mut().insert("Authorization", format!("Bearer {key}").parse()?);
+    let (ws, _) = tokio::time::timeout(std::time::Duration::from_secs(8), tokio_tungstenite::connect_async(req))
+        .await
+        .map_err(|_| anyhow!("speech service did not answer in 8 s"))?
+        .map_err(|e| anyhow!("speech service: {e}"))?;
+    let (mut up, mut down) = ws.split();
+    let session = json!({ "type": "session.update", "session": { "type": "transcription", "audio": { "input": {
+        "format": { "type": "audio/pcm", "rate": 24000 },
+        "transcription": { "model": model },
+        "turn_detection": { "type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": 450 },
+        "noise_reduction": { "type": "near_field" }
+    }}}});
+    up.send(Message::Text(session.to_string().into())).await?;
+    info("voice", format!("listening session open with openai/{model} in {} ms", t0.elapsed().as_millis()));
+    app.bus.emit("listening", json!({ "on": true, "model": model }));
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+    tokio::spawn(async move {
+        let mut partial = String::new();
+        let mut bytes_sent: u64 = 0;
+        let mut speech_at: Option<std::time::Instant> = None;
+        loop {
+            tokio::select! {
+                frame = rx.recv() => match frame {
+                    Some(pcm) => {
+                        bytes_sent += pcm.len() as u64;
+                        let ev = json!({ "type": "input_audio_buffer.append", "audio": base64::engine::general_purpose::STANDARD.encode(&pcm) });
+                        if up.send(Message::Text(ev.to_string().into())).await.is_err() {
+                            warn("voice", "speech service closed the session");
+                            break;
+                        }
+                    }
+                    None => break, // microphone off
+                },
+                msg = down.next() => {
+                    let Some(Ok(msg)) = msg else { warn("voice", "speech service connection ended"); break };
+                    let Message::Text(t) = msg else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                    match v["type"].as_str().unwrap_or("") {
+                        "input_audio_buffer.speech_started" => {
+                            speech_at = Some(std::time::Instant::now());
+                            partial.clear();
+                            app.bus.emit("listening", json!({ "on": true, "speaking": true }));
+                        }
+                        "input_audio_buffer.speech_stopped" => app.bus.emit("listening", json!({ "on": true, "speaking": false })),
+                        k if k.ends_with("input_audio_transcription.delta") => {
+                            partial.push_str(v["delta"].as_str().unwrap_or(""));
+                            app.bus.emit("transcript", json!({ "partial": partial }));
+                        }
+                        k if k.ends_with("input_audio_transcription.completed") => {
+                            let text = v["transcript"].as_str().unwrap_or("").trim().to_string();
+                            partial.clear();
+                            let spoke = speech_at.take().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                            charge(&app, &model, bytes_sent);
+                            bytes_sent = 0;
+                            if text.is_empty() {
+                                continue;
+                            }
+                            info("voice", format!("heard {} characters ({} ms after speech began)", text.chars().count(), spoke));
+                            app.bus.emit("transcript", json!({ "final": text, "model": model }));
+                            if is_stop(&text) {
+                                let stopped = app.stop_task("stopped by voice");
+                                app.bus.emit("notice", json!({ "text": if stopped { "Stopped." } else { "Nothing is running." } }));
+                                continue;
+                            }
+                            if let Err(e) = app.start_task(text, None, None) {
+                                app.bus.emit("notice", json!({ "text": e }));
+                            }
+                        }
+                        "error" => {
+                            let m = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
+                            warn("voice", format!("speech service error: {}", clip(&m, 200)));
+                            app.bus.emit("notice", json!({ "text": format!("Speech: {}", clip(&m, 120)) }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        charge(&app, &model, bytes_sent);
+        let _ = up.close().await;
+        info("voice", "listening session closed");
+        app.bus.emit("listening", json!({ "on": false }));
+    });
+    Ok(tx)
+}
+
+/// Listening is billed by audio time sent, speech or not.
+fn charge(app: &App, model: &str, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let seconds = bytes as f64 / 48_000.0;
+    let mut c = app.cost.lock();
+    c.audio_s += seconds;
+    if let Some(p) = super::stt_price_per_min(model) {
+        c.session_usd += p * seconds / 60.0;
+    }
+}
