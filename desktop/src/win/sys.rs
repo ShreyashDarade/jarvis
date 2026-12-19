@@ -62,9 +62,15 @@ pub fn set_dpi_aware() {
 }
 
 /// Returns false when another Jarvis is already running.
+/// One Jarvis per profile: a second launch with the same data folder finds the first one. A copy
+/// with its own data folder (JARVIS_DATA_DIR, for example a test profile) runs beside it.
 pub fn single_instance() -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::util::data_dir().to_string_lossy().to_lowercase().hash(&mut h);
+    let name = format!("Local\\JarvisDesktop.Singleton.{:016x}", h.finish());
     unsafe {
-        match windows::Win32::System::Threading::CreateMutexW(None, true, &HSTRING::from("Local\\JarvisDesktop.Singleton")) {
+        match windows::Win32::System::Threading::CreateMutexW(None, true, &HSTRING::from(name.as_str())) {
             Ok(h) => {
                 let first = GetLastError() != ERROR_ALREADY_EXISTS;
                 let _ = h; // held open for the life of the process

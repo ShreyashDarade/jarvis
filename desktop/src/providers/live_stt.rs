@@ -96,6 +96,10 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             charge(&app, &model, bytes_sent);
                             bytes_sent = 0;
                             if text.is_empty() {
+                                // Sound but no words: say so, so the owner knows to try again.
+                                if spoke > 600 {
+                                    app.bus.emit("notice", json!({ "text": "Didn't catch that. Say it again." }));
+                                }
                                 continue;
                             }
                             info("voice", format!("heard {} characters ({} ms after speech began)", text.chars().count(), spoke));

@@ -272,27 +272,17 @@ async function startLive() {
     await ctx.audioWorklet.addModule("/mic-worklet.js");
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     const node = new AudioWorkletNode(ctx, "mic", { processorOptions: { block: 960 } });
-    const rec = { live: true, ctx, stream, node, lastVoice: performance.now(), pre: [], floor: 0.008, sending: false, hang: 0 };
+    const rec = { live: true, ctx, stream, node, lastVoice: performance.now() };
     S.rec = rec;
-    // Only speech is sent (and billed): a local level gate opens on voice with 300 ms of audio from
-    // just before, and stays open 900 ms after the voice stops so the service hears the pause.
+    // Every frame goes to the speech service, whose own voice detection decides what is speech.
+    // (A local level gate saved a little cost but dropped quietly spoken requests.)
     node.port.onmessage = (e) => {
       const f = e.data, rms = levels(f);
+      if (rms > 0.01) rec.lastVoice = performance.now();
+      else if (performance.now() - rec.lastVoice > 90000) { stopMic(); toast("Microphone muted after 90 s of quiet"); return; }
       const pcm = new Int16Array(f.length);
       for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-1, Math.min(1, f[i])) * 0x7fff;
-      const voice = rms > Math.max(0.015, rec.floor * 3.0);
-      if (!voice) rec.floor = rec.floor * 0.97 + Math.min(rms, 0.05) * 0.03;
-      if (voice) { rec.lastVoice = performance.now(); rec.hang = 23; }
-      else if (performance.now() - rec.lastVoice > 90000) { stopMic(); toast("Microphone muted after 90 s of quiet"); return; }
-      const send = (b) => { if (S.ws && S.ws.readyState === 1) S.ws.send(b); };
-      if (voice || rec.hang > 0) {
-        if (!rec.sending) { rec.sending = true; for (const b of rec.pre) send(b); rec.pre = []; }
-        send(pcm.buffer);
-        if (!voice) rec.hang--;
-      } else {
-        rec.sending = false;
-        rec.pre.push(pcm.buffer); if (rec.pre.length > 8) rec.pre.shift();
-      }
+      if (S.ws && S.ws.readyState === 1) S.ws.send(pcm.buffer);
     };
     ctx.createMediaStreamSource(stream).connect(node);
     micUi(true);
@@ -733,7 +723,7 @@ function connect() {
         break;
       }
       case "listening":
-        if (data.on === false && S.rec?.live) stopMic();
+        if (data.on === false && S.rec?.live) { stopMic(); toast("Stopped listening. Press the microphone or Ctrl+D to talk again."); }
         else if (data.speaking === true) status("listening", "hearing you");
         else if (data.speaking === false) status("thinking", "got it");
         break;

@@ -1434,7 +1434,20 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
     crate::win::tray::set_tooltip(&format!("Jarvis · {status}: {}", clip(&summary, 80)));
     hooks::BUSY.store(false, Ordering::SeqCst);
     app.overlay.cursor(None);
-    app.overlay.send(Ov::Status(None));
+    // The outcome stays on screen for a few seconds, over whatever window is in front, so the
+    // owner sees that the task ended even when the Jarvis bar is hidden.
+    let mark = match status { "done" => "Done", "stopped" => "Stopped", _ => "Not done" };
+    app.overlay.send(Ov::Status(Some(format!("{mark}: {}", clip(&summary, 110)))));
+    {
+        let (app2, id) = (app.clone(), task.id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(if status == "done" { 5 } else { 8 })).await;
+            // Only if no newer task has put its own caption up since.
+            if app2.current.lock().as_ref().map_or(true, |c| c.id == id) {
+                app2.overlay.send(Ov::Status(None));
+            }
+        });
+    }
     let usd = app.cost.lock().session_usd;
     app.bus.emit("run_end", json!({ "run": task.id, "status": status, "summary": summary, "turns": turns, "seconds": started.elapsed().as_secs_f64(), "session_usd": usd }));
     audit(json!({ "kind": "task_end", "run": task.id, "status": status, "turns": turns }));
@@ -1579,6 +1592,9 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     let mut stale_streak = 0u32;
     let mut verified = false;
     let mut acted_any = false;
+    // Clicks, typing and keys: work whose result only the screen shows. Window, file, clipboard
+    // and volume commands are checked by Jarvis itself, so they need no second look.
+    let mut acted_ui = false;
     let mut waiting_on_helpers = false;
     let mut empty_done_checked = false;
 
@@ -1914,6 +1930,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                         if on_screen && o.status == Status::Ok {
                             acted_this_turn = true;
                             acted_any = true;
+                            acted_ui |= !matches!(keep, Cmd::Sys(_) | Cmd::Open { .. });
                         }
                         if on_screen && !matches!(o.status, Status::Denied | Status::Planned) {
                             ex.turn_acted = true;
@@ -2035,7 +2052,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         }
         if let Some(s) = ex.done.take() {
             // A task that took several turns on screen gets a second look from the checker.
-            if settings.verify_done && !verified && turn >= 2 && acted_any && task.mode == Mode::Auto {
+            if settings.verify_done && !verified && turn >= 2 && acted_ui && task.mode == Mode::Auto {
                 if let Some(m) = app.resolve(&settings.router) {
                     verified = true;
                     match verify_done(app, &m, &task.text, &history, &s, &live).await {

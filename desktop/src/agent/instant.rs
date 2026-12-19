@@ -14,8 +14,9 @@ fn press(k: &str) -> Option<Vec<Cmd>> {
 
 /// Commands for a phrase. `center` is the scroll target in screen coordinates.
 pub fn parse(text: &str, center: (f64, f64)) -> Option<Vec<Cmd>> {
-    let lower = text.trim().trim_end_matches(['.', '!']).to_lowercase();
-    let t = re(r"^(hey |ok |okay )?(jarvis[, ]+)?(please |can you |could you )?").replace(&lower, "").to_string();
+    // Questions are requests too ("Can you open Chrome?"): the polite opener and the question mark go.
+    let lower = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let t = re(r"^(hey |ok |okay )?(jarvis[, ]+)?(please |can you |could you |would you |will you |can you please |could you please |go ahead and |i want to |i'd like to )?(please )?").replace(&lower, "").to_string();
     let t = t.trim().trim_end_matches(" please").to_string();
     if t.is_empty() {
         return None;
@@ -25,8 +26,14 @@ pub fn parse(text: &str, center: (f64, f64)) -> Option<Vec<Cmd>> {
         if tasky {
             return None;
         }
-        // Keep the original casing for app names and links.
-        let target = text.trim().splitn(2, ' ').nth(1).unwrap_or(&c[2]).trim().trim_end_matches(['.', '!']).to_string();
+        // Keep the original casing for app names and links: the same characters, taken from the
+        // original text where the lower-case name sits.
+        let orig = text.trim().trim_end_matches(['.', '!', '?']);
+        let name = c[2].trim();
+        let target = match lower.rfind(name) {
+            Some(i) if orig.is_char_boundary(i) && orig.is_char_boundary(i + name.len()) && orig.len() == lower.len() => orig[i..i + name.len()].to_string(),
+            _ => name.to_string(),
+        };
         return Some(vec![Cmd::Open { target }]);
     }
     if tasky {
