@@ -76,16 +76,29 @@ function idleStatus() {
 
 // ---------- tasks ----------
 $("ask").addEventListener("input", () => $("ask").classList.remove("heard"));
-$("ask-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
+async function sendTask(queue) {
   const text = $("ask").value.trim();
   if (!text) return;
   try {
-    const r = await api("/api/task", "POST", { text });
+    const r = await api("/api/task", "POST", { text, queue, target: $("bind").value || undefined });
     $("ask").value = "";
     if (r.steered) toast("Added to the running task");
+    else if (r.queued) toast(`Queued: it runs after the current task (${r.queued} waiting)`);
   } catch (err) { toast(err.message, 5200); }
-});
+}
+$("ask-form").addEventListener("submit", (e) => { e.preventDefault(); sendTask(false); });
+// Shift+Enter: run after the current task instead of changing it.
+$("ask").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); sendTask(true); } });
+// "Work in": tie the next task to one open window.
+async function bindFill() {
+  try {
+    const v = await api("/api/windows"), sel = $("bind"), cur = sel.value;
+    sel.innerHTML = '<option value="">the window I used last</option>' + v.windows.map((w) => `<option value="${esc(w.title)}">${esc(w.title.slice(0, 60))} · ${esc(w.process.replace(/\.exe$/i, ""))}</option>`).join("");
+    sel.value = cur;
+  } catch {}
+}
+$("bind").addEventListener("focus", bindFill);
+$("bind").addEventListener("mousedown", bindFill);
 $("stop").onclick = () => api("/api/stop", "POST").catch(() => {});
 
 // ---------- live feed ----------
@@ -207,7 +220,8 @@ function onRunEnd(d) {
 // ---------- voice (provider APIs; microphone captured here) ----------
 async function speak(text) {
   const st = S.state;
-  if (!st?.settings?.speak_replies || !st.role_labels?.tts || !text) return;
+  // Without a voice model the server speaks with a Windows voice on this PC.
+  if (!st?.settings?.speak_replies || !text) return;
   try { await new Audio(`/api/speak?t=${TOKEN}&q=${encodeURIComponent(text.slice(0, 1200))}`).play(); } catch {}
 }
 function wav(chunks, rate) {
@@ -233,8 +247,8 @@ $("ask").addEventListener("input", warm);
 async function startMic() {
   if (S.rec) return stopMic(true);
   warm();
-  if (!S.state?.role_labels?.stt) { toast("Add an OpenAI, Groq, Gemini or Mistral key in Models to talk to Jarvis."); return; }
-  if (S.state.live_voice) return startLive();
+  if (!S.state?.role_labels?.stt && !S.state?.local_stt) { toast("Add an OpenAI, Groq, Gemini or Mistral key in Models to talk to Jarvis."); return; }
+  if (S.state.live_voice && S.state.role_labels?.stt) return startLive();
   return startUpload();
 }
 function micUi(on) {
@@ -257,15 +271,27 @@ async function startLive() {
     await ctx.audioWorklet.addModule("/mic-worklet.js");
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     const node = new AudioWorkletNode(ctx, "mic", { processorOptions: { block: 960 } });
-    const rec = { live: true, ctx, stream, node, lastVoice: performance.now() };
+    const rec = { live: true, ctx, stream, node, lastVoice: performance.now(), pre: [], floor: 0.008, sending: false, hang: 0 };
     S.rec = rec;
+    // Only speech is sent (and billed): a local level gate opens on voice with 300 ms of audio from
+    // just before, and stays open 900 ms after the voice stops so the service hears the pause.
     node.port.onmessage = (e) => {
       const f = e.data, rms = levels(f);
-      if (rms > 0.02) rec.lastVoice = performance.now();
-      else if (performance.now() - rec.lastVoice > 90000) { stopMic(); toast("Microphone muted after 90 s of quiet"); return; }
       const pcm = new Int16Array(f.length);
       for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-1, Math.min(1, f[i])) * 0x7fff;
-      if (S.ws && S.ws.readyState === 1) S.ws.send(pcm.buffer);
+      const voice = rms > Math.max(0.015, rec.floor * 3.0);
+      if (!voice) rec.floor = rec.floor * 0.97 + Math.min(rms, 0.05) * 0.03;
+      if (voice) { rec.lastVoice = performance.now(); rec.hang = 23; }
+      else if (performance.now() - rec.lastVoice > 90000) { stopMic(); toast("Microphone muted after 90 s of quiet"); return; }
+      const send = (b) => { if (S.ws && S.ws.readyState === 1) S.ws.send(b); };
+      if (voice || rec.hang > 0) {
+        if (!rec.sending) { rec.sending = true; for (const b of rec.pre) send(b); rec.pre = []; }
+        send(pcm.buffer);
+        if (!voice) rec.hang--;
+      } else {
+        rec.sending = false;
+        rec.pre.push(pcm.buffer); if (rec.pre.length > 8) rec.pre.shift();
+      }
     };
     ctx.createMediaStreamSource(stream).connect(node);
     micUi(true);
@@ -324,6 +350,7 @@ $("mic").onclick = () => startMic();
 
 // ---------- models ----------
 const FIT = {
+  router: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
   actor: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
   fallback: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
   stt: (m) => m.stt,
@@ -332,6 +359,7 @@ const FIT = {
 const ROLES = [
   ["actor", "Acts", "Sees the screen and decides each step."],
   ["fallback", "Backup", "Takes over if the first model fails."],
+  ["router", "Checks", "Small fast model: confirms done and rates risky steps."],
   ["stt", "Hears you", "Speech to text, streamed."],
   ["tts", "Speaks", "Reads replies aloud."],
 ];
@@ -436,7 +464,17 @@ function settingsRender() {
   $("show-jarvis").checked = s.show_jarvis_to_model; $("show-jarvis").onchange = (e) => saveSettings({ show_jarvis_to_model: e.target.checked });
   $("fast-mode").checked = s.fast_mode; $("fast-mode").onchange = (e) => saveSettings({ fast_mode: e.target.checked });
   $("speak-replies").checked = s.speak_replies; $("speak-replies").onchange = (e) => saveSettings({ speak_replies: e.target.checked });
-  $("voice-help").textContent = st.role_labels.tts ? `Spoken with ${st.role_labels.tts.model}.` : "Needs an OpenAI key; replies show as text until then.";
+  $("voice-help").textContent = st.role_labels.tts ? `Spoken with ${st.role_labels.tts.model}.` : st.windows_voices?.length ? `Spoken with the Windows voice ${st.windows_voices[0]} on this PC.` : "Replies show as text.";
+  const tog = (id, key) => { $(id).checked = !!s[key]; $(id).onchange = (e) => saveSettings({ [key]: e.target.checked }); };
+  tog("verify-done", "verify_done"); tog("risk-check", "risk_check"); tog("all-displays", "all_displays"); tog("local-only", "local_only");
+  if (document.activeElement !== $("workspace")) $("workspace").value = s.workspace || "";
+  $("workspace-save").onclick = async () => { await saveSettings({ workspace: $("workspace").value }); toast(s.workspace ? "Workspace saved" : "Files may change anywhere"); };
+  if (document.activeElement !== $("update-url")) $("update-url").value = s.update_url || "";
+  $("startup").checked = !!st.startup;
+  $("startup").onchange = async (e) => { try { S.state = await api("/api/startup", "POST", { on: e.target.checked }); render(); } catch (err) { toast(err.message); } };
+  $("install-help").textContent = st.installed ? "Installed for this user: Start menu, desktop icon, Settings > Apps." : "Running from where it was downloaded. Installing adds Start menu and desktop icons and an uninstall entry.";
+  $("install-btn").hidden = !!st.installed;
+  disclosureRender(); historyStateRender();
   const c = st.cost;
   $("cost-detail").textContent = `this session ${money(c.session_usd)} · ${c.calls} calls · ${c.input + c.cached} in · ${c.output} out`;
   $("paths").textContent = `${st.data_dir} · Jarvis ${st.version} · ${st.apps} apps indexed`;
@@ -446,11 +484,119 @@ function settingsRender() {
   const facts = [["acting with", st.role_labels.actor ? st.role_labels.actor.model : "no model"], ["hearing", st.role_labels.stt ? st.role_labels.stt.model : "no voice key"], ["user", st.user]];
   $("rail-facts").innerHTML = facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
   $("meter").textContent = money(c.session_usd);
-  $("mic").disabled = !st.role_labels.stt;
-  $("mic").title = st.role_labels.stt ? `Speak a task · ${st.role_labels.stt.model}` : "Add a speech key in Models";
+  $("mic").disabled = !st.role_labels.stt && !st.local_stt;
+  $("mic").title = st.role_labels.stt ? `Speak a task · ${st.role_labels.stt.model}` : st.local_stt ? "Speak a task · Windows speech recognition on this PC" : "Add a speech key in Models";
 }
 $("save-instr").onclick = async () => { await saveSettings({ custom_instructions: $("instructions").value }); $("instr-saved").textContent = "saved " + new Date().toLocaleTimeString(); };
-$("reset-mem").onclick = async () => { S.state = await api("/api/memory", "DELETE"); render(); toast("Notes deleted"); };
+// Deleting memory says what goes before it goes.
+$("reset-mem").onclick = () => {
+  const st = S.state, n = st.notes.length + Object.values(st.app_notes || {}).reduce((a, v) => a + v.length, 0);
+  $("reset-warn").textContent = `This deletes ${n} note${n === 1 ? "" : "s"} and ${st.history_count} task${st.history_count === 1 ? "" : "s"} of history. Routines and tools stay.`;
+  for (const id of ["reset-warn", "reset-yes", "reset-no"]) $(id).hidden = false;
+  $("reset-mem").hidden = true;
+};
+const resetDone = () => { for (const id of ["reset-warn", "reset-yes", "reset-no"]) $(id).hidden = true; $("reset-mem").hidden = false; };
+$("reset-no").onclick = resetDone;
+$("reset-yes").onclick = async () => { S.state = await api("/api/memory", "DELETE"); resetDone(); render(); historyLoad(); toast("Notes and history deleted"); };
+
+// ---------- what leaves this PC ----------
+function disclosureRender() {
+  const st = S.state, s = st.settings, L = st.role_labels;
+  const row = (title, sub, on) => `<div class="row"><div><b>${esc(title)}</b><span>${esc(sub)}</span></div><span class="pill-flag${on ? " on" : ""}">${on ? "sent" : "stays here"}</span></div>`;
+  const who = (l) => l ? `${l.provider_name} (${l.model})` : null;
+  $("disclosure").innerHTML =
+    row("Screenshots, the names of on-screen controls, your task's words", who(L.actor) ? `to ${who(L.actor)} on every step${L.fallback ? `; to ${who(L.fallback)} if the first fails` : ""}` : "no acting model", !!L.actor && !L.actor.provider.match(/ollama|lmstudio/)) +
+    row("A smaller screenshot and the task summary", L.router ? `to ${who(L.router)} when it double-checks done or rates a risky step` : "no checker model", !!L.router && (s.verify_done || s.risk_check)) +
+    row("Your voice (only while you speak)", L.stt ? `to ${who(L.stt)}` : st.local_stt ? "transcribed by Windows on this PC" : "no speech model", !!L.stt) +
+    row("Spoken replies' text", L.tts ? `to ${who(L.tts)}` : "spoken by a Windows voice on this PC", !!L.tts) +
+    row("Text of files, the clipboard or the computer's sound that Jarvis reads", "only to the acting model, only when a task asks for it; secret-looking files only if setup allowed", !!L.actor) +
+    row("Logs, history, notes, keys", `kept in ${st.data_dir}; keys encrypted for this Windows user; nothing is sent anywhere else`, false);
+}
+
+// ---------- history, routines, queue ----------
+async function historyLoad() {
+  try {
+    const v = await api("/api/history?q=" + encodeURIComponent($("hist-q").value || ""));
+    const list = v.history || [];
+    $("history-empty").hidden = list.length > 0;
+    $("history").innerHTML = "";
+    for (const e of list) {
+      const li = document.createElement("li"); li.className = "h " + (e.status === "done" ? "ok" : "bad");
+      const when = new Date(e.ts).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      li.innerHTML = `<details><summary><span class="t"></span><span class="m mono"></span></summary><p class="s"></p><ol class="steps-h"></ol><div class="row-end save"></div></details>`;
+      li.querySelector(".t").textContent = e.text;
+      li.querySelector(".m").textContent = `${when} · ${e.status} · ${e.seconds.toFixed(1)} s · ${money(e.usd)}`;
+      li.querySelector(".s").textContent = e.summary;
+      li.querySelector(".steps-h").innerHTML = e.steps.map((x) => `<li>${esc(x)}</li>`).join("");
+      if (e.recipe?.length) {
+        const box = li.querySelector(".save");
+        box.innerHTML = `<input type="text" placeholder="routine name" aria-label="Routine name" maxlength="60"><button class="btn">Save as routine</button>`;
+        box.querySelector("button").onclick = async () => {
+          const name = box.querySelector("input").value.trim() || e.text.slice(0, 40);
+          try { await api("/api/routines", "POST", { from: e.id, name }); toast(`Routine "${name}" saved: say or type its name`); } catch (err) { toast(err.message); }
+        };
+      }
+      $("history").appendChild(li);
+    }
+  } catch (err) { toast(err.message); }
+}
+$("hist-q").addEventListener("input", () => { clearTimeout(historyLoad.h); historyLoad.h = setTimeout(historyLoad, 250); });
+function historyStateRender() {
+  const st = S.state;
+  const r = st.routines || [];
+  $("routines-empty").hidden = r.length > 0;
+  $("routines").innerHTML = "";
+  for (const x of r) {
+    const li = document.createElement("li");
+    li.innerHTML = `<span><b></b><span class="mono"></span></span><span><button class="btn primary">Run</button> <button class="btn">Delete</button></span>`;
+    li.querySelector("b").textContent = x.name;
+    li.querySelector(".mono").textContent = ` ${x.steps.length} steps · run ${x.runs} time${x.runs === 1 ? "" : "s"}`;
+    const [run, del] = li.querySelectorAll("button");
+    run.onclick = () => api("/api/routines/run", "POST", { name: x.name }).catch((e) => toast(e.message));
+    del.onclick = () => api("/api/routines", "DELETE", { name: x.name }).catch((e) => toast(e.message));
+    $("routines").appendChild(li);
+  }
+  queueRender(st.queue || []);
+  const an = Object.entries(st.app_notes || {});
+  $("app-notes-empty").hidden = an.length > 0;
+  $("app-notes").innerHTML = an.map(([app, notes]) => `<div class="app-note"><h4>${esc(app)} <button class="text-btn" data-app="${esc(app)}">Delete</button></h4><ol class="notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ol></div>`).join("");
+  for (const b of $("app-notes").querySelectorAll("button")) b.onclick = () => api("/api/app-notes", "DELETE", { name: b.dataset.app }).catch(() => {});
+  const tools = st.tools || [];
+  $("tools-empty").hidden = tools.length > 0;
+  $("tools").innerHTML = tools.map((t) => `<li><b>${esc(t.name)}</b> <span class="mono">${esc(t.lang)}</span> ${esc(t.description)} <button class="text-btn" data-tool="${esc(t.name)}">Delete</button></li>`).join("");
+  for (const b of $("tools").querySelectorAll("button")) b.onclick = () => api("/api/tools", "DELETE", { name: b.dataset.tool }).catch(() => {});
+  const it = st.interrupted;
+  $("resume").hidden = !it || !!S.run;
+  if (it) $("resume-text").textContent = `Jarvis closed during "${(it.text || "").slice(0, 70)}".`;
+  requestAnimationFrame(syncPill);
+}
+function queueRender(q) {
+  $("queue-box").hidden = q.length === 0;
+  $("queue-list").innerHTML = q.map((t) => `<li>${esc(t)}</li>`).join("");
+  if (S.run && q.length) $("strip-meta").dataset.queue = `${q.length} queued`;
+}
+$("queue-clear").onclick = () => api("/api/queue", "DELETE").catch(() => {});
+$("resume-go").onclick = () => api("/api/resume", "POST").catch((e) => toast(e.message));
+$("resume-no").onclick = () => api("/api/resume", "DELETE").catch(() => {});
+
+// ---------- install and updates ----------
+async function installNow() {
+  const r = await api("/api/install", "POST", { desktop: true });
+  toast(r.restarting ? "Installed. Jarvis restarts from its new place…" : "Installed: " + r.check, 6000);
+}
+$("install-btn").onclick = () => installNow().catch((e) => toast(e.message, 6000));
+$("update-check").onclick = async () => {
+  try {
+    await saveSettings({ update_url: $("update-url").value });
+    const v = await api("/api/update");
+    $("update-help").textContent = v.available ? `Jarvis ${v.latest} is available${v.verified ? "" : " (no published SHA-256, so it will not be installed)"}.` : `Jarvis ${v.current} is the latest.`;
+    $("update-apply").hidden = !(v.available && v.verified);
+  } catch (e) { $("update-help").textContent = "Could not check: " + e.message; }
+};
+$("update-apply").onclick = async () => {
+  try { const v = await api("/api/update", "POST"); toast(v.updated ? `Updated to ${v.updated}. Quit and start Jarvis to use it.` : "Already up to date.", 7000); }
+  catch (e) { toast(e.message, 7000); }
+};
 $("revoke").onclick = async () => { S.state = await api("/api/setup", "DELETE"); render(); };
 
 // ---------- one-time setup ----------
@@ -461,6 +607,7 @@ function setupRender() {
   if (st.setup) return;
   if (S.view !== "console") { setView("console"); ipc("expand"); }
   $("setup-user").textContent = `Windows user ${st.user}`;
+  $("install-choices").querySelector("label").hidden = !!st.installed;
   setupStep(S.step);
   const found = S.models.filter((p) => p.configured && !p.local);
   const rows = found.map((p) => {
@@ -491,7 +638,9 @@ $("setup-next").onclick = async () => {
   try {
     await api("/api/settings", "POST", { speak_replies: $("p-speak").checked }).catch(() => {});
     S.state = await api("/api/setup", "POST", { allow_consequential: $("p-cons").checked, allow_commands: $("p-cmd").checked, send_sensitive_windows: $("p-secret").checked });
+    if ($("p-startup").checked) await api("/api/startup", "POST", { on: true }).catch(() => {});
     render(); setView("pill"); ipc("compact");
+    if ($("p-install").checked && !S.state.installed) { await installNow(); return; }
     toast("Ready. Press Ctrl+Shift+Space from any app.");
   } catch (e) { toast(e.message); b.disabled = false; }
 };
@@ -516,6 +665,7 @@ function showTab(name) {
   for (const t of document.querySelectorAll(".tab")) t.setAttribute("aria-current", t.dataset.tab === name ? "page" : "false");
   for (const p of document.querySelectorAll(".panel")) p.hidden = p.dataset.panel !== name;
   if (name === "live") requestAnimationFrame(marks);
+  if (name === "history") historyLoad();
 }
 for (const t of document.querySelectorAll(".tab")) t.onclick = () => showTab(t.dataset.tab);
 
@@ -542,13 +692,15 @@ function connect() {
       case "thinking": status("thinking", "thinking"); if (S.run) stripNow(`Thinking with ${data.model}…`); break;
       case "line": onLine(data); break;
       case "turn_end": if (data.first_token_ms != null) $("st-ttft").textContent = data.first_token_ms + " ms"; break;
-      case "run_end": onRunEnd(data); break;
+      case "run_end": onRunEnd(data); if (!$("console").hidden) historyLoad(); break;
       case "say": { const li = document.createElement("li"); li.className = "said"; li.textContent = data.text; feedAdd(li); S.said = true; stripNow(data.text, "said"); stripShow(true); speak(data.text); if (S.view === "console") toast(data.text, 6000); break; }
       case "cost": $("meter").textContent = money(data.cost.session_usd); $("st-tok").textContent = `${data.last.input + data.last.cached} in · ${data.last.output} out`; if (S.state) S.state.cost = data.cost; break;
       case "takeover": if (S.run) { status("paused", "you have control"); stripNow("Paused: you have control. Jarvis carries on when you stop.", "running"); } break;
       case "paused": status("paused", "you have control"); break;
       case "resumed": status("working", "working"); if (S.run) stripNow("Carrying on…"); break;
       case "steer": toast("Added: " + data.text); break;
+      case "queue": if (S.state) S.state.queue = data.queue; queueRender(data.queue); break;
+      case "helper": { const li = document.createElement("li"); li.className = "said"; li.textContent = `Helper: ${data.answer}`; feedAdd(li); break; }
       case "transcript": {
         const a = $("ask");
         if (data.partial != null) { a.value = data.partial; a.classList.add("heard"); }
@@ -568,5 +720,5 @@ function connect() {
 
 const Q = new URLSearchParams(location.search);
 setView(Q.get("view") === "console" ? "console" : "pill");
-showTab(["live", "models", "safety", "memory", "settings"].includes(Q.get("tab")) ? Q.get("tab") : "live");
+showTab(["live", "history", "models", "safety", "memory", "settings"].includes(Q.get("tab")) ? Q.get("tab") : "live");
 connect();

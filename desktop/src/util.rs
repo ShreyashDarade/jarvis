@@ -53,9 +53,19 @@ fn append(path: PathBuf, line: &str) {
     }
 }
 
+/// Anything shaped like an API key or bearer token is cut out of log lines, whatever wrote them
+/// (provider error bodies, command text, file names).
+pub fn scrub(msg: &str) -> std::borrow::Cow<'_, str> {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    let r = R.get_or_init(|| {
+        regex::Regex::new(r"(sk-(ant-|or-|proj-)?[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{30,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|(?i:bearer)\s+[A-Za-z0-9._\-]{20,}|gh[pousr]_[A-Za-z0-9]{30,})").unwrap()
+    });
+    r.replace_all(msg, "[key removed]")
+}
+
 fn write_log(file: &str, level: &str, stage: &str, msg: &str) {
     let (day, time) = stamp();
-    let line = format!("{day} {time} {level:<5} [{stage}] {}", msg.replace('\n', " ⏎ "));
+    let line = format!("{day} {time} {level:<5} [{stage}] {}", scrub(msg).replace('\n', " ⏎ "));
     #[cfg(debug_assertions)]
     eprintln!("{line}");
     append(logs_dir().join(format!("{file}-{day}.log")), &line);
@@ -89,7 +99,7 @@ pub fn audit(v: serde_json::Value) {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("ts".into(), serde_json::json!(now_ms()));
     }
-    append(data_dir().join("audit.jsonl"), &v.to_string());
+    append(data_dir().join("audit.jsonl"), &scrub(&v.to_string()));
 }
 
 /// Deletes log files older than `days`.

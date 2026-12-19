@@ -8,3 +8,8 @@ pub mod overlay;
 pub mod sys;
 pub mod uia;
 pub mod control;
+pub mod ocr;
+pub mod sandbox;
+pub mod loopback;
+pub mod tray;
+pub mod speech;

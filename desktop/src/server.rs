@@ -43,7 +43,8 @@ async fn guard(State(app): S, req: Request, next: Next) -> Response {
         let q = req.uri().query().unwrap_or("");
         let qt = q.split('&').find_map(|kv| kv.strip_prefix("t=")).unwrap_or("");
         let ht = req.headers().get("x-jarvis-token").and_then(|h| h.to_str().ok()).unwrap_or("");
-        if qt != app.token && ht != app.token {
+        let bt = req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
+        if qt != app.token && ht != app.token && bt != app.token {
             crate::util::warn("api", format!("refused {path}: missing or wrong token"));
             return bad(StatusCode::FORBIDDEN, "missing token");
         }
@@ -126,7 +127,7 @@ async fn set_role(State(app): S, Json(b): Json<RoleBody>) -> Response {
     let c = Some(RoleChoice { provider: b.provider.clone(), model: b.model.clone() });
     let Some(r) = app.resolve(&c) else { return bad(StatusCode::BAD_REQUEST, "that model is not in the discovered list") };
     let fits = match b.role.as_str() {
-        "actor" | "fallback" => r.model.actor_ok(),
+        "actor" | "fallback" | "router" => r.model.actor_ok(),
         "stt" => r.model.stt,
         "tts" => r.model.tts,
         _ => return bad(StatusCode::BAD_REQUEST, "unknown role"),
@@ -143,6 +144,7 @@ async fn set_role(State(app): S, Json(b): Json<RoleBody>) -> Response {
         match b.role.as_str() {
             "actor" => s.actor = c,
             "fallback" => s.fallback = c,
+            "router" => s.router = c,
             "stt" => s.stt = c,
             _ => s.tts = c,
         }
@@ -170,6 +172,12 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
         if let Some(b) = v.get("fast_mode").and_then(Value::as_bool) {
             s.fast_mode = b;
         }
+        if let Some(b) = v.get("verify_done").and_then(Value::as_bool) {
+            s.verify_done = b;
+        }
+        if let Some(b) = v.get("risk_check").and_then(Value::as_bool) {
+            s.risk_check = b;
+        }
         if let Some(b) = v.get("speak_replies").and_then(Value::as_bool) {
             s.speak_replies = b;
         }
@@ -188,11 +196,25 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
         if let Some(f) = v.get("cost_cap_usd").and_then(Value::as_f64) {
             s.cost_cap_usd = f.max(0.0);
         }
+        if let Some(b) = v.get("all_displays").and_then(Value::as_bool) {
+            s.all_displays = b;
+        }
+        if let Some(b) = v.get("local_only").and_then(Value::as_bool) {
+            s.local_only = b;
+        }
+        if let Some(t) = v.get("update_url").and_then(Value::as_str) {
+            s.update_url = crate::util::clip(t.trim(), 300);
+        }
+        if let Some(t) = v.get("workspace").and_then(Value::as_str) {
+            s.workspace = crate::util::clip(t.trim(), 400);
+        }
         if let Some(t) = v.get("custom_instructions").and_then(Value::as_str) {
             s.custom_instructions = crate::util::clip(t, 4000);
         }
         s.save();
     }
+    // Local only changes which models may fill the roles.
+    app.ensure_defaults();
     app.bus.emit("state", app.state_json());
     Json(app.state_json())
 }
@@ -201,9 +223,11 @@ async fn clear_notes(State(app): S) -> Json<Value> {
     {
         let mut s = app.settings.write();
         s.notes.clear();
+        s.app_notes.clear();
         s.save();
     }
-    crate::util::audit(json!({ "kind": "memory_reset" }));
+    crate::agent::memory::clear_history();
+    crate::util::audit(json!({ "kind": "memory_reset", "what": "notes, app notes and task history" }));
     app.bus.emit("state", app.state_json());
     Json(app.state_json())
 }
@@ -213,13 +237,16 @@ struct TaskBody {
     text: String,
     mode: Option<Mode>,
     target: Option<String>,
+    #[serde(default)]
+    queue: bool,
 }
 async fn warm(State(app): S) -> StatusCode {
     app.warm();
     StatusCode::NO_CONTENT
 }
 async fn task(State(app): S, Json(b): Json<TaskBody>) -> Response {
-    match app.start_task(b.text, b.mode, b.target.filter(|t| !t.trim().is_empty())) {
+    let r = if b.queue { app.enqueue(b.text) } else { app.start_task(b.text, b.mode, b.target.filter(|t| !t.trim().is_empty())) };
+    match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad(StatusCode::CONFLICT, e),
     }
@@ -247,16 +274,32 @@ async fn ui_log(Json(e): Json<UiEvent>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// Speech-to-text: the window posts 16 kHz WAV; partial text streams over the WebSocket.
+/// Speech-to-text: the window posts 16 kHz WAV; partial text streams over the WebSocket. With
+/// no speech model (or local only) the Windows recogniser on this PC transcribes it.
 async fn transcribe(State(app): S, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let choice = app.settings.read().stt.clone();
-    let Some(r) = app.resolve(&choice) else { return bad(StatusCode::PRECONDITION_FAILED, "No speech model yet. Add an OpenAI, Groq, Gemini or Mistral key in Models.") };
-    let Some(key) = r.key.clone() else { return bad(StatusCode::PRECONDITION_FAILED, "The speech model has no key.") };
     if body.len() < 2000 {
         return bad(StatusCode::BAD_REQUEST, "no speech recorded");
     }
-    let seconds = (body.len() as f64 - 44.0) / 32000.0;
     let auto = headers.get("x-jarvis-autorun").and_then(|h| h.to_str().ok()) == Some("1");
+    let choice = app.settings.read().stt.clone();
+    let cloud = app.resolve(&choice).filter(|r| r.key.is_some());
+    let Some(r) = cloud else {
+        let t = std::time::Instant::now();
+        return match crate::app::local_stt(body.to_vec()).await {
+            Ok((text, how)) => {
+                crate::util::info("voice", format!("{how}: {} characters in {} ms", text.chars().count(), t.elapsed().as_millis()));
+                app.bus.emit("transcript", json!({ "final": text, "ms": t.elapsed().as_millis() as u64, "model": how }));
+                let mut out = json!({ "text": text, "model": how });
+                if auto && !text.trim().is_empty() {
+                    out["task"] = app.start_task(text, None, None).unwrap_or_else(|e| json!({ "error": e }));
+                }
+                Json(out).into_response()
+            }
+            Err(e) => bad(StatusCode::PRECONDITION_FAILED, format!("No speech model, and Windows speech recognition failed: {e}")),
+        };
+    };
+    let key = r.key.clone().unwrap_or_default();
+    let seconds = (body.len() as f64 - 44.0) / 32000.0;
     let bus = app.bus.clone();
     let t = std::time::Instant::now();
     crate::util::info("voice", format!("transcribing {seconds:.1} s of audio with {}/{}", r.spec.id, r.model.id));
@@ -288,12 +331,21 @@ async fn transcribe(State(app): S, headers: HeaderMap, body: axum::body::Bytes) 
     }
 }
 
-/// Text-to-speech, streamed straight through as MP3 so playback starts at once.
+/// Text-to-speech, streamed straight through as MP3 so playback starts at once. With no voice
+/// model (or local only) a Windows voice on this PC speaks it.
 async fn speak(State(app): S, Query(q): Query<HashMap<String, String>>) -> Response {
     let text = q.get("q").cloned().unwrap_or_default();
     let choice = app.settings.read().tts.clone();
-    let Some(r) = app.resolve(&choice) else { return bad(StatusCode::PRECONDITION_FAILED, "no voice model") };
-    let Some(key) = r.key.clone() else { return bad(StatusCode::PRECONDITION_FAILED, "no key") };
+    let cloud = app.resolve(&choice).filter(|r| r.key.is_some());
+    let Some(r) = cloud else {
+        let t = crate::util::clip(&text, 1200);
+        return match tokio::task::spawn_blocking(move || crate::win::speech::synthesize(&t, None)).await {
+            Ok(Ok(wav)) => ([(header::CONTENT_TYPE, "audio/wav"), (header::CACHE_CONTROL, "no-store")], wav).into_response(),
+            Ok(Err(e)) => bad(StatusCode::BAD_GATEWAY, format!("Windows voice: {e}")),
+            Err(e) => bad(StatusCode::BAD_GATEWAY, e.to_string()),
+        };
+    };
+    let key = r.key.clone().unwrap_or_default();
     match providers::voice::speak(&app.http, r.spec, &key, &r.model.id, &text).await {
         Ok(resp) => ([(header::CONTENT_TYPE, "audio/mpeg"), (header::CACHE_CONTROL, "no-store")], Body::from_stream(resp.bytes_stream())).into_response(),
         Err(e) => bad(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -409,6 +461,184 @@ fn live_choice(app: &App) -> Option<(String, String)> {
     Some((key, s.model))
 }
 
+// ---------- memory, routines, queue, tools ----------
+
+#[derive(Deserialize)]
+struct HistQ {
+    #[serde(default)]
+    q: String,
+}
+async fn history(Query(h): Query<HistQ>) -> Json<Value> {
+    Json(json!({ "history": crate::agent::memory::history(&h.q, 200) }))
+}
+async fn clear_history(State(app): S) -> Json<Value> {
+    crate::agent::memory::clear_history();
+    crate::util::audit(json!({ "kind": "history_reset" }));
+    app.bus.emit("state", app.state_json());
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct RoutineBody {
+    #[serde(default)]
+    from: String,
+    name: String,
+}
+async fn save_routine(State(app): S, Json(b): Json<RoutineBody>) -> Response {
+    let Some(e) = crate::agent::memory::find(&b.from) else { return bad(StatusCode::NOT_FOUND, "no task with that id in the history") };
+    if e.recipe.is_empty() {
+        return bad(StatusCode::BAD_REQUEST, "that task cannot be replayed (it did not finish, or used a helper or unnamed controls)");
+    }
+    match crate::agent::memory::save_routine(&b.name, &e.text, e.recipe) {
+        Ok(r) => {
+            crate::util::info("routine", format!("saved \"{}\" with {} steps", r.name, r.steps.len()));
+            app.bus.emit("state", app.state_json());
+            Json(json!({ "routine": r })).into_response()
+        }
+        Err(e) => bad(StatusCode::BAD_REQUEST, e),
+    }
+}
+async fn delete_routine(State(app): S, Json(b): Json<RoutineBody>) -> Json<Value> {
+    let ok = crate::agent::memory::delete_routine(&b.name);
+    app.bus.emit("state", app.state_json());
+    Json(json!({ "deleted": ok }))
+}
+async fn run_routine(State(app): S, Json(b): Json<RoutineBody>) -> Response {
+    match app.start_task(format!("run routine {}", b.name), None, None) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(StatusCode::CONFLICT, e),
+    }
+}
+async fn clear_queue(State(app): S) -> Json<Value> {
+    app.queue.lock().clear();
+    app.bus.emit("queue", json!({ "queue": [] }));
+    Json(json!({ "queue": [] }))
+}
+async fn resume(State(app): S) -> Response {
+    match app.resume() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(StatusCode::CONFLICT, e),
+    }
+}
+async fn dismiss_resume(State(app): S) -> Json<Value> {
+    crate::agent::memory::clear_checkpoint();
+    app.bus.emit("state", app.state_json());
+    Json(json!({ "ok": true }))
+}
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+async fn delete_tool(State(app): S, Json(b): Json<NameBody>) -> Json<Value> {
+    let ok = crate::agent::tools::delete(&b.name);
+    app.bus.emit("state", app.state_json());
+    Json(json!({ "deleted": ok }))
+}
+async fn delete_app_note(State(app): S, Json(b): Json<NameBody>) -> Json<Value> {
+    {
+        let mut s = app.settings.write();
+        s.app_notes.remove(&b.name);
+        s.save();
+    }
+    app.bus.emit("state", app.state_json());
+    Json(app.state_json())
+}
+/// Open windows the owner can tie a task to.
+async fn windows_list() -> Json<Value> {
+    let ui = crate::win::hooks::UI_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    let list: Vec<Value> = crate::win::sys::windows()
+        .into_iter()
+        .filter(|w| w.hwnd != ui && !crate::agent::safety::blocked_process(&w.process))
+        .map(|w| json!({ "title": w.title, "process": w.process }))
+        .collect();
+    Json(json!({ "windows": list }))
+}
+
+// ---------- install, start with Windows, updates ----------
+
+#[derive(Deserialize)]
+struct InstallBody {
+    #[serde(default = "yes")]
+    desktop: bool,
+}
+fn yes() -> bool {
+    true
+}
+async fn install(State(app): S, Json(b): Json<InstallBody>) -> Response {
+    match tokio::task::spawn_blocking(move || crate::install::install(b.desktop)).await {
+        Ok(Ok(path)) => {
+            crate::util::audit(json!({ "kind": "installed", "path": path.display().to_string() }));
+            // Hand over to the installed copy: it starts once this one has let go of the port.
+            let already = crate::install::installed();
+            if !already {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("cmd.exe")
+                    .raw_arg(format!("/d /c \"ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"\"", path.display()))
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+                let me = app.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    me.ui(UiCmd::Quit);
+                });
+            }
+            Json(json!({ "installed": path.display().to_string(), "check": crate::install::verify(), "restarting": !already })).into_response()
+        }
+        Ok(Err(e)) => bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+#[derive(Deserialize)]
+struct OnBody {
+    on: bool,
+}
+async fn startup(State(app): S, Json(b): Json<OnBody>) -> Response {
+    match crate::win::tray::set_startup(b.on) {
+        Ok(()) => {
+            crate::util::info("startup", format!("start with Windows {}", if b.on { "on" } else { "off" }));
+            app.bus.emit("state", app.state_json());
+            Json(app.state_json()).into_response()
+        }
+        Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+async fn update_check(State(app): S) -> Response {
+    let url = app.settings.read().update_url.clone();
+    match crate::install::check(&app.http, &url).await {
+        Ok(None) => Json(json!({ "current": crate::app::VERSION, "latest": crate::app::VERSION, "available": false })).into_response(),
+        Ok(Some(u)) => Json(json!({ "current": crate::app::VERSION, "latest": u.version, "available": true, "verified": u.sha256.is_some(), "notes": u.notes })).into_response(),
+        Err(e) => bad(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+async fn update_apply(State(app): S) -> Response {
+    let url = app.settings.read().update_url.clone();
+    match crate::install::check(&app.http, &url).await {
+        Ok(Some(u)) => match crate::install::apply(&app.http, &u).await {
+            Ok(_) => Json(json!({ "updated": u.version, "restart": true })).into_response(),
+            Err(e) => bad(StatusCode::BAD_GATEWAY, e.to_string()),
+        },
+        Ok(None) => Json(json!({ "updated": null, "latest": crate::app::VERSION })).into_response(),
+        Err(e) => bad(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn mcp(State(app): S, Json(msg): Json<Value>) -> Response {
+    // A batch is a list of messages; each gets its reply (notifications get none).
+    if let Some(list) = msg.as_array() {
+        let mut out = Vec::new();
+        for m in list {
+            if let Some(r) = crate::mcp::handle(&app, m.clone()).await {
+                out.push(r);
+            }
+        }
+        return if out.is_empty() { StatusCode::ACCEPTED.into_response() } else { Json(Value::Array(out)).into_response() };
+    }
+    match crate::mcp::handle(&app, msg).await {
+        Some(r) => Json(r).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
 async fn health(State(app): S) -> Json<Value> {
     Json(json!({ "ok": true, "version": crate::app::VERSION, "hooks": crate::win::hooks::HOOKS_OK.load(std::sync::atomic::Ordering::Relaxed), "running": app.current.lock().as_ref().map(|c| c.id.clone()) }))
 }
@@ -435,6 +665,18 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {
         .route("/api/voice", post(transcribe))
         .route("/api/speak", get(speak))
         .route("/api/window", post(window))
+        .route("/api/history", get(history).delete(clear_history))
+        .route("/api/routines", post(save_routine).delete(delete_routine))
+        .route("/api/routines/run", post(run_routine))
+        .route("/api/queue", axum::routing::delete(clear_queue))
+        .route("/api/resume", post(resume).delete(dismiss_resume))
+        .route("/api/tools", axum::routing::delete(delete_tool))
+        .route("/api/app-notes", axum::routing::delete(delete_app_note))
+        .route("/api/windows", get(windows_list))
+        .route("/api/install", post(install))
+        .route("/api/startup", post(startup))
+        .route("/api/update", get(update_check).post(update_apply))
+        .route("/mcp", post(mcp))
         .route("/ws", get(ws))
         .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), guard))

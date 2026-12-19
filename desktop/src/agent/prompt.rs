@@ -43,7 +43,7 @@ pub fn system(coords_1000: bool, mode: Mode, policy: crate::settings::Policy) ->
         off.push("the run command");
     }
     let run_line = if policy.allow_commands {
-        "run \"powershell command\"       (only when nothing above can do the job)\n"
+        "run \"powershell command\"       (only when nothing above can do the job)\ncode python|powershell \"source\"   (runs in a sandbox that cannot change the owner's files; 30 s; output in Results)\ntool make NAME python|powershell \"source\" \"what it does\"  |  tool NAME \"args\"  |  tool list   (reusable sandbox tools)\n"
     } else {
         "(There is no shell: PowerShell and cmd are off. Every file, window and system job has a command above.)\n"
     };
@@ -59,6 +59,7 @@ click X Y [right|middle]      double X Y      triple X Y      move X Y
 drag X1 Y1 X2 Y2               scroll X Y DY [DX]   (DY>0 scrolls down, in wheel notches; 5 is about half a page)
 type "text"                    press KEY[+KEY...]   (e.g. press ctrl+s, press enter, press alt+left)
 click #N / double #N           type #N "text"       focus #N   (#N = numbered element from the list)
+click "Name"                   (clicks the control or on-screen text with that name, found again at click time)
 set #N "text"                  (replaces a field's whole value at once, no typing)
 scroll #N DY                   read #N              (what #N shows; arrives in Results)
 paste "long text"              (inserts text at once through the clipboard; use for anything over a line; \n starts a new line)
@@ -72,11 +73,17 @@ file copy "from" "to" | move "from" "to" | delete "path" (to the Recycle Bin) | 
                                (paths may start with ~, Desktop, Documents, Downloads, Pictures, Music, Videos or %VAR%)
 clip get | clip set "text"     volume (reads the level) | volume 0-100 | up [N] | down [N] | mute | unmute
 processes | kill "program" | sysinfo | lock
-{run_line}wait MS                        inspect X Y W H      (zoomed crop of that area arrives next turn)
+{run_line}listen N                       (hear what the computer plays for N seconds; words in Results)
+ocr [X Y W H]                  (read the text on screen or in an area, with positions)
+look all | look here           (all displays in one picture, or only the working one)
+wait MS                        inspect X Y W H      (zoomed crop of that area arrives next turn)
 say "short spoken reply"       (write {{#N}} in it to say what element #N shows after your commands, e.g. say "It is {{#12}}")
-note "fact worth remembering about the owner or their apps"
+note "fact worth remembering about the owner"      note app "fact about the app in front (kept for that app only)"
+delegate "a reading job for a helper"   (a helper reads files, folders, windows and system facts in parallel; its answer arrives in Results)
 point X Y "label"              point #N "label"     box X Y W H "label"
 circle X Y R "label"           arrow X1 Y1 X2 Y2 "label"     label X Y "text"     clear
+line X1 Y1 X2 Y2 "label"       highlight X Y W H "label" (marker fill)   pen X1 Y1 X2 Y2 X3 Y3 ... (freehand)
+card X Y "title" "body text"   style red|#ff8800 [width] | style reset   (colour of the drawings after it)
 done "one sentence saying exactly what you did"
 
 How to work:
@@ -124,6 +131,15 @@ pub struct Ctx<'a> {
     pub results: &'a [String],
     /// False when this turn carries no screenshot because nothing on screen changed.
     pub fresh: bool,
+    /// How old the screenshot is and how long the last reply took, e.g. "taken 40 ms ago; ...".
+    pub timing: &'a str,
+    /// Keys and buttons held down right now (by Jarvis or the owner).
+    pub held: &'a str,
+    /// Notes kept for the program in front, and its name.
+    pub app_notes: &'a [String],
+    pub app: &'a str,
+    /// Tools saved earlier (name, language, what they do), when commands are allowed.
+    pub tools: &'a str,
 }
 
 pub fn user(c: &Ctx) -> String {
@@ -138,6 +154,9 @@ pub fn user(c: &Ctx) -> String {
     if !c.notes.is_empty() {
         s.push_str(&format!("Notes you saved earlier: {}\n", c.notes.join(" | ")));
     }
+    if !c.app_notes.is_empty() {
+        s.push_str(&format!("Notes about {}: {}\n", c.app, c.app_notes.join(" | ")));
+    }
     let grid = if c.coords_1000 { " (answer in the 0-1000 grid)" } else { "" };
     if c.fresh {
         s.push_str(&format!(
@@ -149,6 +168,15 @@ pub fn user(c: &Ctx) -> String {
             "No screenshot this turn: nothing on screen changed since your last look ({}x{} px of {}{}); element numbers and coordinates still hold. If you must see the screen, end the turn without done and the next turn brings a picture. Turn {} of {}. t={:.1}s since the task began.\n",
             c.img_w, c.img_h, c.scope, grid, c.turn, c.max_turns, c.elapsed_s
         ));
+    }
+    if !c.tools.is_empty() {
+        s.push_str(&format!("Your saved tools (run with: tool NAME \"args\"): {}\n", c.tools));
+    }
+    if !c.timing.is_empty() {
+        s.push_str(&format!("Timing: {}\n", c.timing));
+    }
+    if !c.held.is_empty() {
+        s.push_str(&format!("Held down now: {} (keys you hold stay down until keyup or release)\n", c.held));
     }
     if !c.windows.is_empty() {
         s.push_str(&format!("Open windows: {}\n", c.windows));

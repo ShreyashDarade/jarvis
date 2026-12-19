@@ -120,6 +120,12 @@ impl Held {
         self.keys.retain(|k| *k != vk);
         send(&[key(vk, true)])
     }
+    /// What Jarvis is holding down right now, for the model's state line.
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.keys.iter().map(|k| key_name(*k)).collect();
+        v.extend(self.buttons.iter().map(|b| format!("{b:?} mouse button").to_lowercase()));
+        v
+    }
     /// Releases everything Jarvis holds. Safe to call any number of times.
     pub fn release_all(&mut self) {
         for b in std::mem::take(&mut self.buttons) {
@@ -281,6 +287,19 @@ pub fn vk_named(name: &str) -> Option<VIRTUAL_KEY> {
         }
     };
     Some(vk)
+}
+
+/// A readable name for a key Jarvis holds.
+pub fn key_name(vk: VIRTUAL_KEY) -> String {
+    for n in ["shift", "ctrl", "alt", "win", "lshift", "rshift", "lctrl", "rctrl", "lalt", "ralt", "space", "enter", "tab", "up", "down", "left", "right"] {
+        if vk_named(n) == Some(vk) {
+            return n.to_string();
+        }
+    }
+    match vk.0 {
+        0x30..=0x39 | 0x41..=0x5A => ((vk.0 as u8) as char).to_ascii_lowercase().to_string(),
+        v => format!("key 0x{v:02x}"),
+    }
 }
 
 pub fn is_modifier(vk: VIRTUAL_KEY) -> bool {

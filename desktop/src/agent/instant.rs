@@ -58,12 +58,13 @@ pub fn parse(text: &str, center: (f64, f64)) -> Option<Vec<Cmd>> {
     // "type hello world" or "type 'exact text'" types where the cursor is. Anything that names a
     // place or more ("type 'hi' in the search box", "type hi into Notepad") goes to the model,
     // which can find that place.
-    if let Some(c) = re(r"(?i)^(type|write) (.+)$").captures(text.trim().trim_end_matches(['.', '!'])) {
+    // "write ..." usually means a file, a message or an email, so only "type" is taken here.
+    if let Some(c) = re(r"(?i)^(type) (.+)$").captures(text.trim().trim_end_matches(['.', '!'])) {
         let body = c[2].trim();
         let quoted = re(r#"^(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’)$"#).captures(body);
         let text = match quoted {
             Some(q) => (1..=4).find_map(|i| q.get(i)).map(|m| m.as_str().to_string()),
-            None if re(r#"["'“”‘’]|\b(in|into|on|at|to|inside|under|below|above|field|box|window|app)\b"#).is_match(&body.to_lowercase()) => None,
+            None if re(r#"["'“”‘’\\/:]|\b(in|into|on|at|to|inside|under|below|above|field|box|window|app|file|folder|document|containing|then|and then)\b"#).is_match(&body.to_lowercase()) => None,
             None => Some(body.to_string()),
         };
         if let Some(text) = text.filter(|t| !t.is_empty() && t.split_whitespace().count() <= 40) {
@@ -148,4 +149,16 @@ pub fn click_label(text: &str) -> Option<String> {
         return None;
     }
     Some(label)
+}
+
+/// Words that stop the running task instead of starting or steering one ("stop", "cancel that",
+/// "never mind"), typed or spoken.
+pub fn is_stop(text: &str) -> bool {
+    let t: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        t.as_str(),
+        "stop" | "stop it" | "stop now" | "stop that" | "please stop" | "stop please" | "cancel" | "cancel that" | "cancel it" | "jarvis stop" | "stop jarvis"
+            | "abort" | "halt" | "never mind" | "nevermind" | "forget it"
+    )
 }

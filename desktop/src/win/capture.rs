@@ -85,6 +85,14 @@ pub fn changed(a: &[u8], b: &[u8]) -> bool {
     a.len() != b.len() || a.iter().zip(b).any(|(x, y)| (*x as i32 - *y as i32).abs() >= 6)
 }
 
+/// Share of thumbnail blocks (0..1) that differ visibly: a popup is a few percent, a new page most of it.
+pub fn changed_frac(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 1.0;
+    }
+    a.iter().zip(b).filter(|(x, y)| (**x as i32 - **y as i32).abs() >= 6).count() as f32 / a.len() as f32
+}
+
 fn to_rgb(raw: &Raw, crop: Option<Rect>) -> RgbImage {
     let c = crop.unwrap_or(Rect { left: 0, top: 0, right: raw.w as i32, bottom: raw.h as i32 });
     let (cw, ch) = (c.w().max(1) as u32, c.h().max(1) as u32);

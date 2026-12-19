@@ -18,11 +18,7 @@ pub fn supports(provider: &str, model: &str) -> bool {
     provider == "openai" && (model.contains("transcribe") || model == "whisper-1")
 }
 
-/// Spoken words that stop the running task instead of starting a new one.
-fn is_stop(text: &str) -> bool {
-    let t: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
-    matches!(t.trim(), "stop" | "stop it" | "stop now" | "cancel" | "cancel that" | "jarvis stop" | "stop jarvis" | "abort" | "halt" | "never mind" | "nevermind")
-}
+use crate::agent::instant::is_stop;
 
 /// Opens a session and returns the sender for audio frames. Dropping the sender ends it.
 pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Sender<Vec<u8>>> {
@@ -49,6 +45,10 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
         let mut partial = String::new();
         let mut bytes_sent: u64 = 0;
         let mut speech_at: Option<std::time::Instant> = None;
+        // Early start: when speech stops and the words heard so far already make a task, it starts
+        // then instead of after the final transcript (a few hundred ms sooner). The final words
+        // then either match (nothing more to do) or steer the task with the correction.
+        let mut early: Option<String> = None;
         loop {
             tokio::select! {
                 frame = rx.recv() => match frame {
@@ -69,10 +69,22 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                     match v["type"].as_str().unwrap_or("") {
                         "input_audio_buffer.speech_started" => {
                             speech_at = Some(std::time::Instant::now());
+                            early = None;
+                            app.warm();
                             partial.clear();
                             app.bus.emit("listening", json!({ "on": true, "speaking": true }));
                         }
-                        "input_audio_buffer.speech_stopped" => app.bus.emit("listening", json!({ "on": true, "speaking": false })),
+                        "input_audio_buffer.speech_stopped" => {
+                            app.bus.emit("listening", json!({ "on": true, "speaking": false }));
+                            let words = partial.trim().to_string();
+                            if words.split_whitespace().count() >= 3 && !is_stop(&words) && app.current.lock().is_none() {
+                                info("voice", format!("starting early on {} characters heard so far", words.chars().count()));
+                                match app.start_task(words.clone(), None, None) {
+                                    Ok(_) => early = Some(words),
+                                    Err(e) => app.bus.emit("notice", json!({ "text": e })),
+                                }
+                            }
+                        }
                         k if k.ends_with("input_audio_transcription.delta") => {
                             partial.push_str(v["delta"].as_str().unwrap_or(""));
                             app.bus.emit("transcript", json!({ "partial": partial }));
@@ -88,6 +100,18 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             }
                             info("voice", format!("heard {} characters ({} ms after speech began)", text.chars().count(), spoke));
                             app.bus.emit("transcript", json!({ "final": text, "model": model }));
+                            if let Some(e) = early.take() {
+                                let n = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                                if n(&e) == n(&text) {
+                                    info("voice", "final words match the early start");
+                                    continue;
+                                }
+                                if !is_stop(&text) && app.current.lock().is_some() {
+                                    info("voice", "final words differ from the early start: steering the task");
+                                    let _ = app.start_task(format!("Correction, the owner actually said: {text}"), None, None);
+                                    continue;
+                                }
+                            }
                             if is_stop(&text) {
                                 let stopped = app.stop_task("stopped by voice");
                                 app.bus.emit("notice", json!({ "text": if stopped { "Stopped." } else { "Nothing is running." } }));
