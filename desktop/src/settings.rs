@@ -96,6 +96,9 @@ pub struct Settings {
     /// Where to check for a newer Jarvis: a GitHub releases API address or a JSON manifest
     /// ({"version", "url", "sha256"}). Empty: the project's GitHub releases.
     pub update_url: String,
+    /// Live session (beta): one realtime connection per task; the screen streams in as it
+    /// changes and actions stream out, instead of one request per step.
+    pub live_session: bool,
     /// Every display in one picture instead of the working one.
     pub all_displays: bool,
     /// Use only models and voices that run on this PC: no screenshots, audio or text leave it.
@@ -131,6 +134,7 @@ impl Default for Settings {
             fast_mode: true,
             workspace: String::new(),
             all_displays: false,
+            live_session: false,
             update_url: String::new(),
             local_only: false,
         }

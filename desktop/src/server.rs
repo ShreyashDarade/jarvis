@@ -199,6 +199,9 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
         if let Some(b) = v.get("all_displays").and_then(Value::as_bool) {
             s.all_displays = b;
         }
+        if let Some(b) = v.get("live_session").and_then(Value::as_bool) {
+            s.live_session = b;
+        }
         if let Some(b) = v.get("local_only").and_then(Value::as_bool) {
             s.local_only = b;
         }
@@ -215,6 +218,7 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
     }
     // Local only changes which models may fill the roles.
     app.ensure_defaults();
+    app.prepare_live();
     app.bus.emit("state", app.state_json());
     Json(app.state_json())
 }
