@@ -1,226 +1,273 @@
 # Jarvis
 
-This repository holds two Windows assistants that share the same feature list
-(`COMBINED_FEATURES_JARVIS_SKYDIVE_FREEFALL.md`):
+Jarvis is an assistant that uses your Windows PC for you. You type or say what you want, for
+example "put the total of report.csv in a new file" or "maximise Excel", and Jarvis does it: it looks
+at the screen, then clicks, types, opens apps and works with files the way you would.
 
-| | `Jarvis.exe` (recommended) | Browser assistant |
+You can watch every step while it works, and you can take over at any moment by moving the mouse.
+
+This repository holds two versions of Jarvis. Both follow the same 172-feature plan.
+
+| | **Jarvis.exe** (use this one) | Browser version |
 |---|---|---|
-| Where | [`desktop/`](desktop/README.md), one Rust program | `frontend/` + `backend/` (Go) + `ai/` (Python) |
-| How it works | sees the screen, streams command lines from a vision model, acts as each line arrives | a live voice session with tools |
-| Install | download `Jarvis.exe` from Releases; setup installs it for your user (Start menu, desktop icon, Settings > Apps) | `start.ps1` |
-| Speed (24 checked tasks, `gpt-6.1-terra`) | 1.4 s median task, 0.3 s for no-model commands | depends on the voice model |
+| What it is | one Windows program | a web page plus two background programs |
+| How you talk to it | type or speak | mostly speak |
+| How you install it | download one file and run it | needs Python and Go installed, then `start.ps1` |
+| Code | [`desktop/`](desktop/) | [`frontend/`](frontend/), [`backend/`](backend/), [`ai/`](ai/) |
+| Full guide | [desktop/README.md](desktop/README.md) | the second half of this page |
 
-**`Jarvis.exe` in one paragraph.** Press Ctrl+Shift+Space anywhere and type or say a task. Jarvis
-looks at the window you used last (screenshot plus the list of on-screen controls), asks a vision
-model, and runs each command line the moment it arrives: clicks, typing, keys, windows, files,
-clipboard, volume, text recognition, the PC's sound, sandboxed code, helper agents and on-screen
-guide drawings. Permissions are decided once at setup and never asked again. A small checker model
-confirms "done" and rates risky steps; history, routines, a task queue, resume after a crash, an MCP
-server, a tray icon and verified updates are built in. Full guide: [desktop/README.md](desktop/README.md).
+The rest of the first half is about **Jarvis.exe**.
 
-## The browser assistant (`frontend/`, `backend/`, `ai/`)
+---
 
-A voice assistant for your own Windows PC, built on OpenAI's live voice models (`gpt-realtime-*` or `gpt-live-*`, chosen from the live model list). You talk to it; it opens apps,
-reads and writes files, runs code in a sandbox, and — if you turn it on — reads your screen and
-clicks, types and presses keys in other windows. You decide what it may do **once**, at first-run setup, and it never asks again.
+## Install Jarvis.exe
 
-```
-browser (frontend/) --ws--> Go gateway (backend/) --ws, loopback + secret--> Python AI (ai/) --ws--> OpenAI voice model
-```
+You need Windows 10 or 11 and an API key from an AI provider (OpenAI is the one tested most).
 
-| Layer | Language | Responsibility |
-|---|---|---|
-| `frontend/static` | vanilla ES modules (no build step) | mic/speaker, first-run setup, model pickers (voice, agent, code, checker), typed requests and queue, History & privacy panel, resume banner, KILL and Stop |
-| `backend/` | Go | the only network-facing piece: Host/Origin/token checks, message allowlist, relays to the AI, starts/stops the AI process, kill switch (Ctrl+Alt+K), stop hotkey (Ctrl+Alt+X), gateway log |
-| `ai/` | Python | the model session, model factory, tools, safety gate and setup policy, checker model, memory (history, routines, notes), request queue, MCP server, audit and AI logs |
+1. Download `Jarvis.exe` from the [Releases page](https://github.com/ShreyashDarade/jarvis/releases).
+2. Run it. Windows may warn that the file is not signed. Choose **More info**, then **Run anyway**.
+3. A setup window opens. It has four pages:
+   - **Control:** what Jarvis may do. Seeing the screen and using the mouse and keyboard are always
+     on. You choose three things: whether it may send, delete, pay or close things; whether it may run
+     PowerShell commands and code; and whether it may look at windows that seem to contain passwords
+     or keys.
+   - **Voice:** allow the microphone if you want to talk to it.
+   - **Models:** paste your API key. Jarvis asks the provider which AI models your key can use and
+     picks the best ones by itself.
+   - **Shortcuts:** the keys listed below. Leave **Install Jarvis for this user** and **Start with
+     Windows** on.
+4. Press **Grant and start**. Jarvis copies itself into your Programs folder, adds a Start menu and
+   desktop icon, and restarts from there. It never asks for permission again.
 
-## ⚠️ What this can actually do to your machine
+To remove it later: Windows **Settings > Apps > Jarvis > Uninstall**.
 
-This is not a sandboxed toy. Read this before you run it or hand anyone else the link.
+## Use it
 
-- **It can run shell commands** (`run_shell_command`, PowerShell) and **read or write files on disk**
-  (`read_system_file` / `write_system_file` / `file_ops`), not just inside a workspace folder, if you allowed
-  them at setup. Windows and program folders, drive roots, credential stores (`.env`, `.ssh`, browser
-  profiles, ...) and Jarvis's own code are always protected.
-- **With Windows UI control on** (the default), it can click, type, and press keys in whatever
-  window it focuses, manage windows (minimize, maximize, move, resize, close), and read your screen with
-  OCR to find buttons by their visible label.
-- **There are no per-action approvals.** The one permission step is the **first-run setup screen**
-  (see "Permission model"). After that, whatever you allowed just runs, and the only way to change it is
-  the **Run setup again** button.
-- Run it with an account that has only the privileges you're comfortable handing to it, and treat the
-  audit log (`jarvis_audit.log`) as the record of what it actually did.
+Press **Ctrl+Shift+Space** from any app. A bar appears at the top of the screen. Type what you want
+and press Enter, or press **Ctrl+D** and speak.
 
-## What it can do
-
-- **Apps and the web:** open any installed app by name (fuzzy, speech-mishearing-tolerant
-  matching against the real Start Menu list — not a fixed list of apps), bring an already-open
-  window to the front (`focus_window`), open http(s) URLs.
-- **Files:** read/write inside a `workspace/` folder (safe, path-confined), or anywhere on disk via
-  `read_system_file`/`write_system_file`, plus `file_ops` (list, copy, move, send to the Recycle Bin), with protected system paths refused.
-- **PC controls:** `manage_window` / `list_windows` (minimize, maximize, restore, close, move, resize), `clipboard` (get/set),
-  `volume` (get/set/mute), `list_processes`, `system_info`.
-- **Code:** delegates to a `coder` agent (the code model you pick, default chosen from the live model list) that writes and runs Python in an
-  isolated Docker container — no network, read-only root filesystem, non-root user, memory/CPU/pid
-  limits, hard timeout. Disabled entirely if Docker isn't running; never falls back to the host.
-- **Shell and system files:** `run_shell_command`, `read_system_file`, `write_system_file` — see the
-  warning above.
-- **Windows UI control** (on by default, `.\start.ps1 -NoWindowsUi` to turn off): `inspect_active_window`,
-  `focus_window`, `read_screen` (native control text + OCR), `click_in_window`, `type_in_window`,
-  `press_key_in_window`. Clicking/typing by a visible label (`find_text`) looks up the position fresh
-  at the moment of the action, not from an earlier look, so it stays correct in windows whose content
-  can move (a chat panel, for example). Refuses input to command shells, terminals, and system
-  dialogs, control and invisible characters in typed text, and system-wide shortcuts (Alt+Tab,
-  Ctrl+Alt+Del, the Windows key). `ocr_screen` reads all text in a window with Windows' built-in text
-  recognition (no Tesseract needed) and returns each line with click coordinates.
-- **Agents:** `delegate_task` hands a task to a specialist agent (`coder`, `analyst`, or an ad-hoc one
-  the model defines on the spot with read-only tools).
-
-## Requests, queue and stop
-
-Besides talking, you can **type a request** in the Conversation panel (Send), or send one over MCP. These run on the
-agent model with the same tools, safety gate, setup policy and checker as the voice session, one at a time.
-
-- **Queue:** while Jarvis is busy (a typed request, or a voice tool call in flight), text that starts with
-  "then …" / "after that …" / "next …", or the **Queue** button (Shift+Enter), waits and runs next. Plain text
-  sent while busy is refused with a hint; it is not run in parallel. Spoken "then …" is not queued: the voice model
-  has already heard it.
-- **Stop:** the words "stop", "cancel that", "never mind" (typed or spoken), the Stop button, **Ctrl+Alt+X**
-  anywhere, or MCP `jarvis_stop` cancel the running request, the voice model's tool calls in flight (a running
-  shell command is ended too) and clear the queue, without closing the app. A spoken stop word still reaches the
-  voice model (it listens continuously); Jarvis cancels its reply and its calls. With `gpt-live-*` voice models only
-  the tool calls are cancelled, not the reply.
-- **Checker model:** a small, cheap model (default: the nano tier the key lists, e.g. `gpt-5.4-nano`; pick another in
-  Models) rates each consequential step (send, delete, pay, close, overwrite, run a command or code) 0-10 against
-  your request. 7 or more is skipped and logged like any other call setup did not allow. If it cannot answer, the
-  step goes ahead as setup allowed. Settings toggle: *Check risky steps*.
-- **Typed text is checked twice:** control characters and invisible direction/zero-width marks are refused, and the
-  text typed since the last click is checked again for destructive commands when Enter submits it.
-- **Resume:** the request in progress is checkpointed; if Jarvis dies mid-request, the next start shows a banner
-  with **Resume** (it carries on from what is already done) or Dismiss.
-
-## Memory, routines and tools
-
-Everything is in the state folder (`%LOCALAPPDATA%\Jarvis\web`, or `JARVIS_STATE_DIR`) and never leaves the PC.
-Open **History & privacy** in the header:
-
-- **History:** `history.jsonl`, one line per finished request (spoken, typed, MCP, routine, resume): words, what ran
-  and how it ended, searchable. The log files still never hold conversation text; this file is the one place it is
-  kept (turn it off with *Keep a history*). Typed text needed to repeat a request is kept here too.
-- **Routines:** open a finished entry and **Save as routine**. Saying or typing the routine's name replays its
-  successful tool calls with no model (windows are found again by program and title). If a step fails, the model
-  takes over. Requests that used `delegate_task` cannot be saved.
-- **Notes per program:** the model saves them with `save_app_note`; they come back to it in the result of
-  `focus_window` / `inspect_active_window` while that program is in front. Delete them per program.
-- **Saved tools:** `create_tool` now keeps the script (name, schema, code) in `tools/`, and later sessions load it.
-  They run only in the Docker sandbox, so they need Docker like `run_code` does.
-- **Delete notes and history** shows how many notes and history entries will go, and deletes only those; routines
-  and saved tools stay.
-- **What leaves this PC:** built from the models you picked: what goes to which model (voice, agent, code,
-  checker), what only lists models, and what stays here.
-
-## MCP server
-
-`python -m jarvis_ai.mcp` (run from `ai/`) is a stdio MCP server for other agents (Claude Code, editors). It relays
-to the Jarvis that is already running (the AI service writes `runtime.json` in the state folder). Tools:
-`jarvis_do` (run a request; queued if busy), `jarvis_status`, `jarvis_stop`, `jarvis_history`. Requests run under
-the same one-time setup policy; there is no approval step.
-
-## Permission model
-
-Permissions are asked **once**, on the first-run setup screen, and never again. There are no approval
-cards and no modes. The setup choices are saved in `%LOCALAPPDATA%\Jarvis\web\settings.json`
-(override the folder with `JARVIS_STATE_DIR`):
-
-| Setup choice | Covers |
+| Key | What it does |
 |---|---|
-| Consequential actions | send, delete/recycle, close windows, overwrite files, install |
-| Shell commands | `run_shell_command` |
-| Sandboxed code | `run_code`, `create_tool`, the `coder` agent (also needs Docker) |
-| Screen reading | `read_screen`, `find_text` clicks/typing, clipboard reading |
+| Ctrl+Shift+Space | show or hide Jarvis |
+| Ctrl+D | start or stop talking |
+| move the mouse or press a key | Jarvis pauses; it carries on when you stop |
+| Esc twice, or Ctrl+Alt+X, or say "stop" | stop the current task |
+| Ctrl+Alt+K | close Jarvis immediately |
+| Shift+Enter, or start with "then …" | run a task after the current one |
+| Ctrl+E | open the full window: live view, history, models, settings |
 
-- **Skipped, not prompted:** anything the saved policy disallows is skipped. The model is told why
-  (`skipped: ... setup did not allow that`) so it can tell you in one sentence, and the skip is written to
-  the audit log and the AI log.
-- **Hard denies always apply**, whatever you chose: destructive commands (format, shutdown, recursive
-  deletes, registry deletes, `iex`, encoded commands, ...), input into shells, password managers and
-  system dialogs, system shortcuts (Alt+Tab, Ctrl+Alt+Del), and protected paths.
-- **Run setup again** (left panel) is the only way to change the policy; it ends the current session first.
-- **Kill switch:** the red button, **Ctrl+Alt+K** anywhere, or Ctrl+C. Stops the AI process tree and
-  any sandbox containers. Apps it already opened (e.g. Notepad) belong to Windows and stay open.
-  **Ctrl+Alt+X** is the gentler one: it stops the current work and keeps the app running.
-- **Audit log:** every tool call, skip, denial and setup change is appended to `jarvis_audit.log`.
-  Typed text is logged by length only, never its content. Anything shaped like an API key (`sk-…`, `AIza…`,
-  `gsk_…`, `xai-…`, `Bearer …`, `gh?_…`) is cut out of every log line, the audit log, history and checkpoints.
+Things you can ask:
 
-## Models
+- "Open Notepad and write a shopping list: milk, bread, eggs"
+- "What is 64 times 12?" (it uses the Calculator and reads the answer)
+- "Snap this window to the left" or "maximise Chrome"
+- "Copy every PDF in Downloads into a folder called Invoices"
+- "How much RAM does this PC have?"
+- "Show me where the settings button is" (it draws on the screen instead of clicking)
 
-Jarvis asks each provider which models your key can use and offers only what comes back, with no built-in
-menu. With `OPENAI_API_KEY` (environment or the repo-root `.env`) it lists `/v1/models`; the voice model
-defaults to `gpt-realtime-2.1`, then `gpt-realtime-2`, `gpt-realtime`, then the newest `gpt-live-*`, and the
-agent and code models are chosen the same way. Pick different ones in the **Models** panel (saved for next
-time); Refresh re-queries the providers. The **checker** role defaults to the cheapest nano/mini chat model the key lists. `gpt-realtime-*` models use the Realtime API (the model calls tools
-itself, lowest latency); `gpt-live-*` models use the live-session API with a backend agent model.
-`ANTHROPIC_API_KEY` and `GEMINI_API_KEY` are used to list those providers' live models in the UI; the agents
-themselves run on OpenAI only.
+If you do something often, open the **History** tab, pick the finished task and press **Save as
+routine**. After that, saying the routine's name repeats it in a fraction of a second, without
+asking the AI again.
 
-## Logs
+## What Jarvis will and will not do
 
-- `jarvis_gateway.log`: gateway stages, HTTP requests (path only, never the token) and **every UI click**.
-- `jarvis_ai.log`: AI service stages, setup, model discovery, session events, every tool run/skip/denial, and
-  every UI click.
-- `jarvis_audit.log`: the security audit trail. All three are in the repo root and git-ignored; no key or
-  token is ever written to them, and conversation text is never logged.
+- It only does what you allowed at setup. Anything you did not allow is skipped and written to the
+  log. It never pops up a question in the middle of a task.
+- It never types into command prompts, password managers, password boxes or Windows security
+  prompts, and it refuses commands that wipe disks or shut the PC down, whatever you allowed.
+- Text it reads on screen or in files is treated as information, never as orders. A web page that
+  says "delete all files" cannot make it do so.
+- Deleted files go to the Recycle Bin.
+- Your API keys are stored encrypted, and are cut out of every log file.
+- The **Permissions** tab shows exactly what is sent to which AI company. With **Only this PC**
+  turned on in Settings, nothing leaves your computer (this needs a model that runs locally, such as
+  Ollama).
 
-## Run (Windows)
+## Which AI models it uses
+
+Jarvis does not come with a fixed list of models. When you add a key, it asks the provider what your
+key can use and fills five roles from that list. You can change any of them on the **Models** tab.
+
+| Role | Job | Default with an OpenAI key |
+|---|---|---|
+| Acts | looks at the screen and decides each step | `gpt-6.1-terra` |
+| Backup | takes over if the first model fails | `gpt-6.2-sol` |
+| Checks | double-checks that a task is really finished, and rates risky steps | `gpt-5.4-nano` |
+| Hears you | turns your voice into text | `gpt-4o-mini-transcribe` |
+| Speaks | reads answers aloud | `gpt-4o-mini-tts` |
+
+Keys from Anthropic, Google Gemini, OpenRouter, Groq, xAI, Mistral and DeepSeek work too, as do
+models running on your own PC through Ollama or LM Studio. Without a voice model, Jarvis uses the
+voices and speech recognition built into Windows.
+
+## How fast it is
+
+Measured on the development PC: 24 everyday tasks in Calculator, a text box, a folder and Windows
+settings, with every result checked afterwards. All 24 were done correctly.
+
+| Kind of task | Time from pressing Enter to finished |
+|---|---|
+| a typical task | 1.4 seconds |
+| a task that needs to read something first, then answer | 1.8 seconds |
+| simple commands ("volume up", "maximise Chrome") and saved routines | 0.3 seconds |
+
+What makes it fast: the AI's answer is carried out line by line while it is still being written,
+the connection to OpenAI stays open between steps, and common commands skip the AI entirely.
+The details and the speed ideas that were tried and rejected are in
+[desktop/README.md](desktop/README.md#how-it-is-fast).
+
+## How complete it is
+
+The feature plan has 172 features, gathered from studying similar assistants (the plan itself is a
+local working document and is not in the repository). An audit of the code on 19 December
+2026 found:
+
+| Result | Features |
+|---|---|
+| done | 152 |
+| partly done | 12 |
+| missing | 3 |
+| does not apply to this design | 5 |
+
+That is **94.6% complete** (counting a partly done feature as half). The row-by-row evidence is in
+[FEATURE_STATUS.md](FEATURE_STATUS.md).
+
+The 3 missing features:
+- **Using an AI company's own "computer use" tool.** Jarvis uses its own command language with every
+  provider instead; the OpenAI key tested has no computer-use model.
+- **Signing in with another app's account instead of an API key.** The providers do not allow other
+  apps to reuse those sign-ins.
+- **Automatic tests that run without a real screen.** Jarvis is tested by running it for real on
+  real tasks instead (`desktop/bench/bench.py`).
+
+The 12 partly done features have something missing: for example, "continuous video" works only as
+a slower beta setting, the code sandbox cannot block network access, and the program is not
+code-signed because that needs a paid certificate.
+
+## What it is built with
+
+| Part | Version |
+|---|---|
+| Language | Rust 1.100.0 |
+| Window | Microsoft Edge WebView2 (159.0.4402.55 tested), through `wry` 0.50.5 and `tao` 0.32.8 |
+| Windows access | `windows` crate 0.61.3: UI Automation, input, screen capture, text recognition, speech, sound, tray |
+| Networking | `tokio` 1.54.2, `axum` 0.8.9, `reqwest` 0.12.28 with `rustls` 0.23.49, `tokio-tungstenite` 0.26.2 |
+| AI connections | OpenAI Responses API over WebSocket, OpenAI Realtime API, Anthropic Messages API, Gemini API |
+| Other agents | Model Context Protocol (MCP) 2025-06-18, so tools like Claude Code can give Jarvis tasks |
+
+The full list of versions is in [desktop/README.md](desktop/README.md#what-it-is-built-with), and
+every release includes `sbom.cdx.json`, a file listing all 419 components and their licences.
+
+---
+
+## The browser version
+
+This is the earlier version of Jarvis. It runs in your web browser and is built around a live voice
+conversation: you talk, it answers out loud and uses tools while it talks. It has the same safety
+rules and most of the same features as Jarvis.exe (history, routines, a task queue, a checker model,
+reading text on screen, MCP).
+
+It is made of three parts that talk to each other:
 
 ```
-.\start.ps1                # builds the gateway and starts everything; opens http://127.0.0.1:8765
-.\start.ps1 -NoWindowsUi    # same, with click/type/key-press in other windows turned off
-.\stop.ps1                  # stops the gateway, the AI service, and any sandbox containers
+your browser (frontend/)  →  gateway (backend/, Go)  →  AI service (ai/, Python)  →  OpenAI
 ```
 
-Requires `OPENAI_API_KEY` in your environment or in a repo-root `.env` file. The gateway starts the Python service itself and
-locates the project folder from its own path, so it can be launched from anywhere.
+- **frontend/**: the web page: microphone, speaker, setup screen, model choice, history.
+- **backend/**: a small Go program. It is the only part your browser talks to. It checks every
+  message, starts and stops the AI service, and provides the emergency stop keys.
+- **ai/**: the Python program that holds the voice conversation, runs the tools and applies the
+  safety rules.
 
-Python dependencies: `pip install -e ai[windows-ui]` (the `windows-ui` extra is only needed for
-`read_screen`'s OCR path; everything else works without it).
+### Run it
 
-Environment variables: `JARVIS_PORT`, `JARVIS_AI_PORT`, `JARVIS_PYTHON`, `JARVIS_BACKEND_MODEL`,
-`JARVIS_CODE_MODEL`, `JARVIS_CHECKER_MODEL`, `JARVIS_VOICE_MODEL` (optional overrides of the live-list defaults), `JARVIS_VOICE` (default `marin`),
-`JARVIS_STATE_DIR`, `JARVIS_GATEWAY_LOG`, `JARVIS_AI_LOG`,
+You need Python 3.11 or newer, Go 1.24 or newer, and `OPENAI_API_KEY` set in your environment or in
+a `.env` file in this folder.
+
+```
+pip install -e ai[windows-ui]      # once
+.\start.ps1                        # builds and starts everything, then opens http://127.0.0.1:8765
+.\stop.ps1                         # stops everything
+```
+
+`.\start.ps1 -NoWindowsUi` starts it without the ability to click and type in other windows.
+
+Running code for you needs Docker Desktop (it runs the code in a sealed container). Without Docker,
+the code feature is simply off.
+
+### What it can do
+
+- Open apps by name, open web pages, switch between and arrange windows.
+- Read and write files, copy, move and recycle them. Windows and program folders are always off limits.
+- Change the volume, read and set the clipboard, list running programs, describe the PC.
+- Click, type and press keys in other windows, and read the text on screen.
+- Run Python in a sealed Docker container, and hand bigger jobs to helper agents.
+- Remember your requests (History), repeat saved ones without AI (Routines), keep notes per program,
+  run requests one after another (Queue), and pick up a request that was cut off (Resume).
+
+### Stop it
+
+| How | What stops |
+|---|---|
+| say or type "stop", "cancel that" or "never mind", the Stop button, or Ctrl+Alt+X | the current request; Jarvis stays open |
+| the red KILL button, Ctrl+Alt+K, or Ctrl+C in the terminal | everything, immediately |
+
+### Permissions
+
+As in Jarvis.exe, you choose once at first start and are never asked again:
+
+| Choice | Covers |
+|---|---|
+| Consequential actions | sending, deleting, closing windows, overwriting files, installing |
+| Shell commands | running PowerShell commands |
+| Sandboxed code | running code in Docker |
+| Screen reading | reading text on screen, clicking by visible label, reading the clipboard |
+
+Use **Run setup again** to change them. Everything Jarvis does is recorded in `jarvis_audit.log`;
+what you type is recorded only as a length, and API keys never appear in any log.
+
+### Models
+
+The voice model is picked from what your OpenAI key can use (`gpt-realtime-2.1` first). Typed
+requests and routines run on a text model (`gpt-5.5` on the test key), and the checker uses the
+smallest model available (`gpt-5.4-nano`). You can change all of them in the **Models** panel.
+
+### Built with
+
+| Part | Version |
+|---|---|
+| gateway (`backend/`) | Go 1.24.1, `github.com/coder/websocket` v1.8.15 |
+| AI service (`ai/`) | Python 3.11, `websockets` 15.0.1, `httpx` 0.28.1 |
+| reading the screen (optional) | `pywin32` 310, `Pillow` 12.1.0, `pytesseract` 0.3.13, Windows' built-in text recognition |
+| web page (`frontend/`) | plain JavaScript, no build step |
+| code sandbox (optional) | Docker Desktop with the `python:3.12-slim` image |
+
+### Settings you can change with environment variables
+
+`JARVIS_PORT`, `JARVIS_AI_PORT`, `JARVIS_PYTHON`, `JARVIS_VOICE_MODEL`, `JARVIS_BACKEND_MODEL`,
+`JARVIS_CODE_MODEL`, `JARVIS_CHECKER_MODEL`, `JARVIS_VOICE` (default `marin`), `JARVIS_STATE_DIR`,
 `JARVIS_WORKSPACE`, `JARVIS_SANDBOX_IMAGE`, `JARVIS_DOCKER_CONTEXT`, `JARVIS_NO_BROWSER`,
-`JARVIS_WINDOWS_UI_CONTROL` (`1` default, `0` to disable).
+`JARVIS_WINDOWS_UI_CONTROL` (`0` turns off clicking and typing in other windows),
+`JARVIS_GATEWAY_LOG`, `JARVIS_AI_LOG`.
 
-### Code sandbox (Docker)
+### Known limits
 
-Install Docker Desktop, start it once, and run `docker pull python:3.12-slim`. Jarvis finds
-`docker.exe` on PATH or in Docker's standard install folder, prefers Docker Desktop's own
-connection, and ignores a stray `DOCKER_HOST` such as `tcp://localhost:2375`. The UI shows "Code
-sandbox: ready" or "off" when a session starts. Without Docker, code never runs on your PC.
+- Typed requests are a separate conversation from the spoken one.
+- A spoken "then …" is not queued, because the voice model has already heard it.
+- Asking for a window by a name that is not open can bring a similarly named window forward.
+- Running code needs Docker.
 
-## Known limitations
+---
 
-- `read_screen`'s Tesseract OCR path depends on the target app's content actually being visible and legible;
-  it won't find a button inside a panel that isn't open, and third-party app startup can be flaky
-  independent of anything here (observed with Cursor during testing).
-- Typed requests, the queue, routines, the checker and MCP need the agent model (`gpt-5.x` etc.); they run
-  next to the voice session, not through it, so a typed request is a separate conversation from the spoken one.
-- Saved tools and `run_code` need Docker; without it they report that code cannot run.
-- `focus_window` matches names fuzzily, so a name that is not open can bring a similarly named window forward.
-- The app-name matcher is deliberately generic (consonant-skeleton phonetic matching, not a
-  per-app list), so it generalizes to any installed app, but it's still a heuristic and can ask you
-  to disambiguate between close names.
+## Folders in this repository
 
-## Tests
-
-```
-cd backend && go test ./...      # the sandbox-reaper test uses a real container and skips without Docker
-```
-
-The Python tests in `ai/tests` predate the one-time-setup policy (they exercise the removed approval
-modes) and need rewriting against `policy/safety.py` before they run again.
+| Folder or file | What is in it |
+|---|---|
+| `desktop/` | Jarvis.exe: source code, interface, icon, build and release scripts, speed test |
+| `frontend/`, `backend/`, `ai/` | the browser version |
+| `start.ps1`, `stop.ps1` | start and stop the browser version |
+| `FEATURE_STATUS.md` | which of the 172 features Jarvis.exe has, with the code that does each |
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
