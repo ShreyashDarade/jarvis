@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Jarvis Setup</title>
+<style>
+  :root { --ink: #121516; --paper: #dce8f0; --ground: #c3d7e5; --teal: #0f5257; --signal: #2fd6c6; --dim: #46545c; --line: rgba(18,21,22,.14); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 14px/1.5 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; color: var(--ink); user-select: none; }
+  body { display: grid; grid-template-columns: 210px 1fr; background: var(--ground); }
+  aside { background: var(--ink); color: #e8eef1; padding: 28px 22px; display: flex; flex-direction: column; gap: 22px; }
+  .mark { width: 44px; height: 44px; border-radius: 50%; border: 5px solid var(--signal); display: grid; place-items: center; }
+  .mark i { width: 10px; height: 10px; border-radius: 50%; background: var(--signal); }
+  aside h1 { font-size: 20px; font-weight: 600; margin: 0; }
+  aside ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; color: #8e9ba2; }
+  aside li[data-on="now"] { color: #fff; font-weight: 600; }
+  aside li[data-on="done"] { color: var(--signal); }
+  aside .ver { margin-top: auto; font: 12px Consolas, monospace; color: #8e9ba2; }
+  main { display: flex; flex-direction: column; padding: 30px 34px 22px; }
+  section { flex: 1; display: none; }
+  section.on { display: block; }
+  h2 { font-size: 22px; font-weight: 600; margin: 0 0 10px; }
+  p { margin: 0 0 12px; color: var(--dim); }
+  .opt { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); margin-bottom: 8px; cursor: pointer; }
+  .opt input { margin-top: 3px; accent-color: var(--teal); width: 16px; height: 16px; }
+  .opt b { display: block; font-weight: 600; }
+  .opt span { color: var(--dim); font-size: 13px; }
+  .where { font: 12px Consolas, monospace; color: var(--dim); word-break: break-all; }
+  ul.steps { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 7px; }
+  ul.steps li { display: flex; gap: 10px; align-items: center; }
+  ul.steps li::before { content: ""; width: 14px; height: 14px; border-radius: 50%; border: 2px solid #9fb0ba; flex: none; }
+  ul.steps li[data-s="run"]::before { border-color: var(--teal); border-right-color: transparent; animation: spin .8s linear infinite; }
+  ul.steps li[data-s="ok"]::before { background: var(--teal); border-color: var(--teal); }
+  ul.steps li[data-s="err"]::before { background: #c44533; border-color: #c44533; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .err { color: #c44533; margin-top: 12px; white-space: pre-wrap; }
+  footer { display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
+  button { font: inherit; height: 34px; padding: 0 18px; border-radius: 6px; border: 1px solid rgba(18,21,22,.25); background: #e9f1f6; cursor: pointer; }
+  button.primary { background: var(--teal); border-color: var(--teal); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<aside>
+  <div class="mark"><i></i></div>
+  <h1>Jarvis Setup</h1>
+  <ol id="nav"><li data-p="welcome">Welcome</li><li data-p="options">Options</li><li data-p="install">Install</li><li data-p="done">Finish</li></ol>
+  <div class="ver" id="ver"></div>
+</aside>
+<main>
+  <section id="welcome">
+    <h2>Install Jarvis</h2>
+    <p>Jarvis uses your PC for you: you type or say a task, and it does it in your apps while you watch.</p>
+    <p id="state"></p>
+    <p>Setup installs Jarvis for your Windows user only. It needs no administrator rights and adds no services or drivers. You can remove it any time in Settings &gt; Apps.</p>
+  </section>
+  <section id="options">
+    <h2>Choose options</h2>
+    <p>Jarvis will be installed in:</p>
+    <p class="where" id="where"></p>
+    <label class="opt"><input type="checkbox" id="desktop" checked><div><b>Desktop icon</b><span>A Jarvis icon on your desktop. The Start menu entry is always added.</span></div></label>
+    <label class="opt"><input type="checkbox" id="startup" checked><div><b>Start with Windows</b><span>Jarvis waits in the tray (next to the clock) when you sign in.</span></div></label>
+  </section>
+  <section id="install">
+    <h2 id="install-title">Installing…</h2>
+    <ul class="steps" id="steps"></ul>
+    <div class="err" id="err"></div>
+  </section>
+  <section id="done">
+    <h2>Jarvis is installed</h2>
+    <p>When Jarvis opens for the first time, it asks once what it may do on this PC, and for an AI provider key. It never asks again.</p>
+    <label class="opt"><input type="checkbox" id="launch" checked><div><b>Open Jarvis now</b><span>Afterwards press Ctrl+Shift+Space from any app.</span></div></label>
+  </section>
+  <footer>
+    <button id="back">Back</button>
+    <button id="next" class="primary">Next</button>
+    <button id="cancel">Cancel</button>
+  </footer>
+</main>
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const PAGES = ["welcome", "options", "install", "done"];
+  let page = 0, info = {};
+  const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+  function show(i) {
+    page = i;
+    PAGES.forEach((p, k) => $(p).classList.toggle("on", k === i));
+    for (const li of $("nav").children) { const k = PAGES.indexOf(li.dataset.p); li.dataset.on = k < i ? "done" : k === i ? "now" : ""; }
+    $("back").hidden = i === 0 || i >= 2;
+    $("cancel").hidden = i >= 2;
+    $("next").textContent = i === 1 ? "Install" : i === 3 ? "Finish" : "Next";
+    $("next").disabled = i === 2;
+  }
+  // Called by Setup with facts about this PC, and with each install step as it happens.
+  window.setupInfo = (v) => {
+    info = v;
+    $("ver").textContent = "Jarvis " + v.version;
+    $("where").textContent = v.dir;
+    $("state").textContent = v.installed ? `Jarvis ${v.installed} is already installed; Setup replaces it with ${v.version}. Your settings, keys and history are kept.` : "";
+    $("next").textContent = v.installed ? "Next" : "Next";
+  };
+  window.setupStep = (name, state, detail) => {
+    let li = [...$("steps").children].find((x) => x.dataset.n === name);
+    if (!li) { li = document.createElement("li"); li.dataset.n = name; $("steps").appendChild(li); }
+    li.dataset.s = state; li.textContent = name + (detail ? " — " + detail : "");
+  };
+  window.setupDone = (ok, error) => {
+    if (ok) { $("install-title").textContent = "Installed"; setTimeout(() => show(3), 700); }
+    else { $("install-title").textContent = "Setup could not finish"; $("err").textContent = error; $("cancel").hidden = false; $("cancel").textContent = "Close"; }
+  };
+  $("next").onclick = () => {
+    if (page === 0) return show(1);
+    if (page === 1) { show(2); return send({ do: "install", desktop: $("desktop").checked, startup: $("startup").checked }); }
+    if (page === 3) return send({ do: "finish", launch: $("launch").checked });
+  };
+  $("back").onclick = () => show(Math.max(0, page - 1));
+  $("cancel").onclick = () => send({ do: "cancel" });
+  show(0);
+  send({ do: "ready" });
+})();
+</script>
+</body>
+</html>

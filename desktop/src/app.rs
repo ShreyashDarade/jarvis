@@ -24,6 +24,8 @@ pub enum UiCmd {
     Hide,
     Show,
     Toggle,
+    /// Show the window and bring it to the front (a second launch of Jarvis.exe).
+    Focus,
     Drag,
     MoveAside,
     Quit,

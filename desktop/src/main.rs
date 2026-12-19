@@ -38,6 +38,24 @@ fn message(text: &str, error: bool) {
     }
 }
 
+/// Asks a running Jarvis (found through runtime.json) to show its window: a second launch brings
+/// the first one forward instead of silently doing nothing.
+fn show_running() -> bool {
+    let info: serde_json::Value = std::fs::read_to_string(util::data_dir().join("runtime.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let (Some(port), Some(token)) = (info["port"].as_u64(), info["token"].as_str()) else { return false };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/api/window"))
+            .header("x-jarvis-token", token)
+            .json(&serde_json::json!({ "action": "focus" }))
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+    })
+}
+
 /// Asks a running Jarvis (found through runtime.json) to quit, and waits for it to go.
 fn quit_running() {
     let info: serde_json::Value = std::fs::read_to_string(util::data_dir().join("runtime.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -97,6 +115,9 @@ fn main() {
     }
     let background = has("--background");
     if !sys::single_instance() {
+        if !show_running() {
+            message("Jarvis is already running. Press Ctrl+Shift+Space, or click the Jarvis icon next to the clock.", false);
+        }
         return;
     }
     // The window is a WebView2 page: check the runtime is there before anything else.
@@ -249,6 +270,12 @@ fn main() {
                     window.set_focus();
                 }
                 UiCmd::Hide => window.set_visible(false),
+                UiCmd::Focus => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                    let _ = webview.evaluate_script("window.jarvisFocus && window.jarvisFocus()");
+                }
                 UiCmd::Show => {
                     window.set_visible(true);
                 }

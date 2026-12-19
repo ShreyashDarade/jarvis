@@ -1,0 +1,28 @@
+[package]
+name = "jarvis-setup"
+version = "0.2.0"
+edition = "2021"
+description = "JarvisSetup.exe: the installer wizard for Jarvis (per-user, no administrator rights)"
+
+[[bin]]
+name = "JarvisSetup"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.32"
+wry = "0.50"
+sha2 = "0.10"
+serde_json = "1"
+
+[dependencies.windows]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_Security"]
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+strip = true
+panic = "abort"

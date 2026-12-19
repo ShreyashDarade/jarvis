@@ -1,4 +1,5 @@
 // Jarvis window. Talks only to the local API; every value shown comes from it.
+(() => {
 "use strict";
 const TOKEN = window.JARVIS_TOKEN;
 const $ = (id) => document.getElementById(id);
@@ -31,7 +32,7 @@ document.addEventListener("click", (e) => {
 window.addEventListener("error", (e) => uiLog("error", `${e.message} at ${(e.filename || "").split("/").pop()}:${e.lineno}`));
 window.addEventListener("unhandledrejection", (e) => uiLog("error", `unhandled: ${e.reason?.message || e.reason}`));
 
-function ipc(msg) { try { window.ipc.postMessage(msg); } catch { api("/api/window", "POST", { action: msg }).catch(() => {}); } }
+function toHost(msg) { try { window.ipc.postMessage(msg); } catch { api("/api/window", "POST", { action: msg }).catch(() => {}); } }
 function toast(text, ms = 3400) {
   const t = $("toast"); t.textContent = text; t.hidden = false;
   clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms);
@@ -49,15 +50,15 @@ function setView(v) {
 function syncPill() {
   if (S.view !== "pill") return;
   const h = Math.ceil($("bar").getBoundingClientRect().height);
-  if (h && h !== syncPill.last) { syncPill.last = h; ipc("pill:" + h); }
+  if (h && h !== syncPill.last) { syncPill.last = h; toHost("pill:" + h); }
 }
 new ResizeObserver(syncPill).observe($("bar"));
 window.jarvisView = setView;
 window.jarvisFocus = () => $("ask").focus();
-$("toggle-view").onclick = () => { if (S.view === "pill") { setView("console"); ipc("expand"); } else { setView("pill"); ipc("compact"); } };
-$("hide").onclick = () => ipc("hide");
-$("quit").onclick = () => ipc("quit");
-$("grip").addEventListener("mousedown", (e) => { if (e.button === 0) ipc("drag"); });
+$("toggle-view").onclick = () => { if (S.view === "pill") { setView("console"); toHost("expand"); } else { setView("pill"); toHost("compact"); } };
+$("hide").onclick = () => toHost("hide");
+$("quit").onclick = () => toHost("quit");
+$("grip").addEventListener("mousedown", (e) => { if (e.button === 0) toHost("drag"); });
 document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (e.ctrlKey && !e.shiftKey && k === "e") { e.preventDefault(); $("toggle-view").click(); }
@@ -363,10 +364,10 @@ const ROLES = [
   ["stt", "Hears you", "Speech to text, streamed."],
   ["tts", "Speaks", "Reads replies aloud."],
 ];
-function rolesRender() {
+function rolesRender(target = "roles") {
   const st = S.state;
   const all = S.models.filter((p) => p.ok && !p.blocked).flatMap((p) => p.models.map((m) => ({ ...m, pname: p.name })));
-  $("roles").innerHTML = "";
+  $(target).innerHTML = "";
   for (const [key, title, help] of ROLES) {
     const list = all.filter(FIT[key]), cur = st.roles[key], lab = st.role_labels[key];
     const div = document.createElement("div"); div.className = "role";
@@ -389,7 +390,7 @@ function rolesRender() {
       try { S.state = await api("/api/roles", "POST", { role: key, provider, model: rest.join("|") }); render(); toast(`${title}: ${rest.join("|")}`); }
       catch (e) { toast(e.message); }
     };
-    $("roles").appendChild(div);
+    $(target).appendChild(div);
   }
 }
 function providersRender() {
@@ -584,9 +585,10 @@ $("resume-go").onclick = () => api("/api/resume", "POST").catch((e) => toast(e.m
 $("resume-no").onclick = () => api("/api/resume", "DELETE").catch(() => {});
 
 // ---------- install and updates ----------
-async function installNow() {
-  const r = await api("/api/install", "POST", { desktop: true });
-  toast(r.restarting ? "Installed. Jarvis restarts from its new place…" : "Installed: " + r.check, 6000);
+async function installNow(restart = true, desktop = true) {
+  const r = await api("/api/install", "POST", { desktop, restart });
+  if (restart) toast(r.restarting ? "Installed. Jarvis restarts from its new place…" : "Installed: " + r.check, 6000);
+  return r;
 }
 $("install-btn").onclick = () => installNow().catch((e) => toast(e.message, 6000));
 $("update-check").onclick = async () => {
@@ -605,54 +607,73 @@ $("revoke").onclick = async () => { S.state = await api("/api/setup", "DELETE");
 
 // ---------- one-time setup ----------
 const KEY_PREFIX = [["sk-ant-", "anthropic"], ["sk-or-", "openrouter"], ["gsk_", "groq"], ["xai-", "xai"], ["AIza", "gemini"], ["sk-", "openai"]];
+const SETUP_LAST = 5;
+// Install is done during setup (the first step) or skipped; Finish then restarts from the installed copy.
+S.installedNow = false;
 function setupRender() {
   const st = S.state;
   $("setup").hidden = !!st.setup;
   if (st.setup) return;
-  if (S.view !== "console") { setView("console"); ipc("expand"); }
+  if (S.view !== "console") { setView("console"); toHost("expand"); }
   $("setup-user").textContent = `Windows user ${st.user}`;
-  $("install-choices").querySelector("label").hidden = !!st.installed;
+  if (st.installed && S.step === 1 && !S.installedNow) S.step = 2;
   setupStep(S.step);
+  // Keys Jarvis found (pasted here, or set in Windows' environment) and what each can do.
   const found = S.models.filter((p) => p.configured && !p.local);
   const rows = found.map((p) => {
     const bad = !p.ok || p.blocked;
-    const what = p.blocked ? "refuses calls: " + p.blocked.replace(/[.\s]+$/, "").slice(0, 70) : p.ok ? `${p.models.length} models · ${p.models.filter(FIT.actor).length} can see` : p.error || "checking";
-    return `<div class="f${bad ? " bad" : ""}"><span>${esc(p.name)}</span><span>${esc(what)}</span></div>`;
+    const from = p.key_source === "environment" ? " (key found in Windows' environment)" : "";
+    const what = p.blocked ? "this key is refused: " + p.blocked.replace(/[.\s]+$/, "").slice(0, 90) + ". Add credit there, or paste another key."
+      : p.ok ? `works: ${p.models.length} models, ${p.models.filter(FIT.actor).length} can see the screen` : p.error ? "not accepted: " + p.error : "checking…";
+    return `<div class="f${bad ? " bad" : ""}"><span>${esc(p.name + from)}</span><span>${esc(what)}</span></div>`;
   });
-  const lab = st.role_labels;
-  if (lab.actor) rows.push(`<div class="f role"><span>Acts with</span><span>${esc(lab.actor.model)}</span></div>`);
-  if (lab.stt) rows.push(`<div class="f role"><span>Hears you with</span><span>${esc(lab.stt.model)}${st.live_voice ? " · live" : ""}</span></div>`);
-  if (lab.tts) rows.push(`<div class="f role"><span>Speaks with</span><span>${esc(lab.tts.model)}</span></div>`);
+  if (!found.length) rows.push(`<div class="f"><span>No key yet</span><span>Paste one above. OpenAI keys start with sk-, Anthropic with sk-ant-, Gemini with AIza.</span></div>`);
   $("setup-found").innerHTML = rows.join("");
+  rolesRender("setup-roles");
 }
 function setupStep(n) {
   S.step = n;
   for (const el of document.querySelectorAll(".sstep")) el.hidden = Number(el.dataset.step) !== n;
   for (const li of $("steplist").children) li.dataset.on = Number(li.dataset.step) < n ? "done" : Number(li.dataset.step) === n ? "now" : "";
-  $("setup-back").hidden = n === 1;
-  $("setup-next").textContent = n === 4 ? "Grant and start" : "Next";
+  $("setup-back").hidden = n === 1 || (n === 2 && S.state?.installed && !S.installedNow);
+  $("setup-next").hidden = n === 1;
+  $("setup-next").textContent = n === SETUP_LAST ? "Grant and start" : "Next";
   const hasActor = !!S.state?.role_labels?.actor;
-  $("setup-hint").textContent = n === 3 && !hasActor ? "Add a key whose provider has a model that can see the screen" : "";
-  $("setup-next").disabled = n === 3 && !hasActor;
+  $("setup-hint").textContent = n === 4 && !hasActor ? "Add a key whose provider has a model that can see the screen" : "";
+  $("setup-next").disabled = n === 4 && !hasActor;
 }
+$("install-now").onclick = async () => {
+  const b = $("install-now"); b.disabled = true; b.textContent = "Installing…";
+  try {
+    const r = await installNow(false, $("p-desktop").checked);
+    if ($("p-startup").checked) await api("/api/startup", "POST", { on: true }).catch(() => {});
+    S.installedNow = true;
+    $("install-checks").hidden = false;
+    $("install-checks").innerHTML = r.check.split(", ").map((c) => `<li>${esc(c)}</li>`).join("");
+    $("install-lede").textContent = `Installed in ${r.installed}.`;
+    b.textContent = "Installed";
+    setTimeout(() => setupStep(2), 900);
+  } catch (e) { toast("Install failed: " + e.message, 7000); b.disabled = false; b.textContent = "Install"; }
+};
+$("install-skip").onclick = () => setupStep(2);
 $("setup-back").onclick = () => setupStep(Math.max(1, S.step - 1));
 $("setup-next").onclick = async () => {
-  if (S.step < 4) return setupStep(S.step + 1);
+  if (S.step < SETUP_LAST) return setupStep(S.step + 1);
   const b = $("setup-next"); b.disabled = true;
   try {
     await api("/api/settings", "POST", { speak_replies: $("p-speak").checked }).catch(() => {});
     S.state = await api("/api/setup", "POST", { allow_consequential: $("p-cons").checked, allow_commands: $("p-cmd").checked, send_sensitive_windows: $("p-secret").checked });
-    if ($("p-startup").checked) await api("/api/startup", "POST", { on: true }).catch(() => {});
-    render(); setView("pill"); ipc("compact");
-    if ($("p-install").checked && !S.state.installed) { await installNow(); return; }
+    render(); setView("pill"); toHost("compact");
+    // Installed during setup: carry on from the installed copy, so the tray and start-up use it.
+    if (S.installedNow && !S.state.installed) { await installNow(true, $("p-desktop").checked); return; }
     toast("Ready. Press Ctrl+Shift+Space from any app.");
   } catch (e) { toast(e.message); b.disabled = false; }
 };
 $("setup-key-add").onclick = async () => {
   const input = $("setup-key"), key = input.value.trim(), b = $("setup-key-add");
   if (!key) return input.focus();
-  const provider = (KEY_PREFIX.find(([p]) => key.startsWith(p)) || [])[1];
-  if (!provider) { toast("Jarvis does not recognise that key. Add it in Models instead, where you pick the provider.", 6500); return; }
+  const provider = $("setup-provider").value || (KEY_PREFIX.find(([p]) => key.startsWith(p)) || [])[1];
+  if (!provider) { toast("Jarvis cannot tell which company this key is from. Pick the provider in the list, then press Add key.", 6500); $("setup-provider").focus(); return; }
   b.disabled = true; b.textContent = "Checking";
   try { await api("/api/keys", "POST", { provider, key }); input.value = ""; await load(); toast("Key accepted"); }
   catch (e) { toast(e.message, 6500); }
@@ -726,3 +747,4 @@ const Q = new URLSearchParams(location.search);
 setView(Q.get("view") === "console" ? "console" : "pill");
 showTab(["live", "history", "models", "safety", "memory", "settings"].includes(Q.get("tab")) ? Q.get("tab") : "live");
 connect();
+})();

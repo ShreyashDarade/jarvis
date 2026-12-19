@@ -1,6 +1,7 @@
 <#
   Builds a release of Jarvis.exe and everything published with it:
-    dist\Jarvis.exe          the program (icon and version embedded)
+    dist\JarvisSetup.exe     the installer people download (carries Jarvis.exe inside it)
+    dist\Jarvis.exe          the program itself, for portable use (icon and version embedded)
     dist\SHA256SUMS.txt      SHA-256 of every file in dist (the in-app updater checks it)
     dist\sbom.cdx.json       CycloneDX 1.5 software bill of materials from Cargo.lock
   Signing: set JARVIS_SIGN_THUMBPRINT to the thumbprint of a code-signing certificate in the
@@ -16,9 +17,20 @@ $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item target\release\Jarvis.exe $dist\Jarvis.exe -Force
 
+# The installer carries this exact Jarvis.exe inside it.
+$env:JARVIS_EXE = (Resolve-Path target\release\Jarvis.exe).Path
+Push-Location setup
+$env:CARGO_TARGET_DIR = (Resolve-Path ..\target).Path
+cargo build --release
+$code = $LASTEXITCODE
+Remove-Item Env:CARGO_TARGET_DIR
+Pop-Location
+if ($code -ne 0) { throw "installer build failed" }
+Copy-Item target\release\JarvisSetup.exe $dist\JarvisSetup.exe -Force
+
 if ($env:JARVIS_SIGN_THUMBPRINT) {
   $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
-  & $signtool.FullName sign /sha1 $env:JARVIS_SIGN_THUMBPRINT /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "$dist\Jarvis.exe"
+  & $signtool.FullName sign /sha1 $env:JARVIS_SIGN_THUMBPRINT /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "$dist\Jarvis.exe" "$dist\JarvisSetup.exe"
   if ($LASTEXITCODE -ne 0) { throw "signing failed" }
   & $signtool.FullName verify /pa "$dist\Jarvis.exe"
 } else {

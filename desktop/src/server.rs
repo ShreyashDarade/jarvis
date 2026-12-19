@@ -371,6 +371,7 @@ async fn window(State(app): S, Json(b): Json<WindowBody>) -> Json<Value> {
         "compact" => UiCmd::Compact,
         "expand" => UiCmd::Expand,
         "hide" => UiCmd::Hide,
+        "focus" => UiCmd::Focus,
         "quit" => UiCmd::Quit,
         _ => UiCmd::Show,
     };
@@ -570,17 +571,21 @@ async fn windows_list() -> Json<Value> {
 struct InstallBody {
     #[serde(default = "yes")]
     desktop: bool,
+    /// Hand over to the installed copy at once (true), or keep running (setup continues here).
+    #[serde(default = "yes")]
+    restart: bool,
 }
 fn yes() -> bool {
     true
 }
 async fn install(State(app): S, Json(b): Json<InstallBody>) -> Response {
-    match tokio::task::spawn_blocking(move || crate::install::install(b.desktop)).await {
+    let desktop = b.desktop;
+    match tokio::task::spawn_blocking(move || crate::install::install(desktop)).await {
         Ok(Ok(path)) => {
             crate::util::audit(json!({ "kind": "installed", "path": path.display().to_string() }));
             // Hand over to the installed copy: it starts once this one has let go of the port.
             let already = crate::install::installed();
-            if !already {
+            if !already && b.restart {
                 use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("cmd.exe")
                     .raw_arg(format!("/d /c \"ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"\"", path.display()))
@@ -592,7 +597,7 @@ async fn install(State(app): S, Json(b): Json<InstallBody>) -> Response {
                     me.ui(UiCmd::Quit);
                 });
             }
-            Json(json!({ "installed": path.display().to_string(), "check": crate::install::verify(), "restarting": !already })).into_response()
+            Json(json!({ "installed": path.display().to_string(), "check": crate::install::verify(), "restarting": !already && b.restart })).into_response()
         }
         Ok(Err(e)) => bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

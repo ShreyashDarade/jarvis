@@ -7,27 +7,25 @@ which Windows 10 and 11 already include; Jarvis checks for it at start and says 
 
 ## Start
 
-1. Run `Jarvis.exe`. The first run opens a four-step setup: **Control → Voice → Models → Shortcuts**.
-2. **Control.** Seeing the screen, the mouse and keyboard, on-screen controls, and windows, files,
-   clipboard and sound are always on while a task runs. Three things are your choice:
-   - sending, deleting, paying, installing and closing;
-   - running PowerShell commands and sandboxed code;
-   - sending windows and files that look like they hold secrets.
+1. Download and run **`JarvisSetup.exe`** from Releases. It is a normal installer (Welcome, Options,
+   Install, Finish) that installs for your user in `%LOCALAPPDATA%\Programs\Jarvis`, with a Start
+   menu entry, an optional desktop icon, an optional start-with-Windows entry and an entry in
+   Settings > Apps. It checks the copied program byte for byte. No administrator rights.
+   `JarvisSetup.exe /S` installs silently.
+2. Jarvis opens its one-time setup: **Install** (skipped when installed) → **Control** → **Voice** →
+   **Models** → **Finish**. Seeing the screen, the mouse and keyboard, on-screen controls, and windows,
+   files, clipboard and sound are always on while a task runs. Three things are your choice:
+   sending, deleting, paying, installing and closing; running PowerShell commands and sandboxed
+   code; sending windows and files that look like they hold secrets. Setup records these once and
+   **Jarvis never asks again**: anything your choices disallow is skipped and logged.
+3. **Models.** Paste any API key (pick the provider if Jarvis cannot tell it from the key): OpenAI,
+   Anthropic, Gemini, OpenRouter, Groq, xAI, Mistral or DeepSeek. Ollama and LM Studio on this PC
+   need no key. Jarvis lists the models your key can use, gives each role a model that suits it, and
+   shows the five roles with pickers right in setup. Before using a key it makes one tiny real call,
+   so a key that cannot pay (no credit) is shown as refused and passed over.
 
-   Setup records these choices once. **Jarvis never asks again**: anything your choices disallow is
-   skipped and logged, never prompted. "Run setup again" in Permissions is the only way to change them.
-3. **Models.** Paste any API key: OpenAI, Anthropic, Gemini, OpenRouter, Groq, xAI, Mistral or
-   DeepSeek. Ollama and LM Studio on this PC need no key. Jarvis lists the models your key can use and
-   picks an acting model that can see the screen, a stronger backup, a small checker, and speech
-   models. Before using a key it makes one tiny real call, so a key that cannot pay is passed over.
-4. **Shortcuts**, then **Grant and start**. Two switches on that page (both on by default):
-   - **Install Jarvis for this user**: copies it to `%LOCALAPPDATA%\Programs\Jarvis`, adds Start menu
-     and desktop icons and an entry in Settings > Apps, checks the copy byte for byte, and restarts
-     from there. No administrator rights.
-   - **Start with Windows**: Jarvis waits in the tray when you sign in.
-
-Command line: `Jarvis.exe --install [--no-desktop] [--quiet]`, `Jarvis.exe --uninstall [--purge] [--quiet]`
-(Settings > Apps runs the same uninstall; `--purge` also deletes settings, keys and logs).
+Opening Jarvis again while it runs brings the running window forward. Uninstall from Settings >
+Apps (`Jarvis.exe --uninstall [--purge] [--quiet]`).
 
 ## Use
 
@@ -205,7 +203,7 @@ Fonts: Outfit and DM Mono (SIL Open Font License 1.1). Release files: CycloneDX 
 ```
 cd desktop
 cargo build --release                      # target\release\Jarvis.exe (icon and version embedded)
-powershell -File scripts\release.ps1       # dist\: Jarvis.exe, SHA256SUMS.txt, sbom.cdx.json
+powershell -File scripts\release.ps1       # dist\: JarvisSetup.exe, Jarvis.exe, SHA256SUMS.txt, sbom.cdx.json
 python bench\bench.py fast                 # the repeatable speed test (see the file's header)
 ```
 

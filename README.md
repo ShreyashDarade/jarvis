@@ -12,7 +12,7 @@ This repository holds two versions of Jarvis. Both follow the same 172-feature p
 |---|---|---|
 | What it is | one Windows program | a web page plus two background programs |
 | How you talk to it | type or speak | mostly speak |
-| How you install it | download one file and run it | needs Python and Go installed, then `start.ps1` |
+| How you install it | download and run `JarvisSetup.exe` | needs Python and Go installed, then `start.ps1` |
 | Code | [`desktop/`](desktop/) | [`frontend/`](frontend/), [`backend/`](backend/), [`ai/`](ai/) |
 | Full guide | [desktop/README.md](desktop/README.md) | the second half of this page |
 
@@ -24,22 +24,36 @@ The rest of the first half is about **Jarvis.exe**.
 
 You need Windows 10 or 11 and an API key from an AI provider (OpenAI is the one tested most).
 
-1. Download `Jarvis.exe` from the [Releases page](https://github.com/ShreyashDarade/jarvis/releases).
+1. Download **`JarvisSetup.exe`** from the [Releases page](https://github.com/ShreyashDarade/jarvis/releases).
 2. Run it. Windows may warn that the file is not signed. Choose **More info**, then **Run anyway**.
-3. A setup window opens. It has four pages:
-   - **Control:** what Jarvis may do. Seeing the screen and using the mouse and keyboard are always
-     on. You choose three things: whether it may send, delete, pay or close things; whether it may run
-     PowerShell commands and code; and whether it may look at windows that seem to contain passwords
-     or keys.
+3. The installer has four pages, like any Windows installer:
+   - **Welcome** says what Jarvis is (and, if an older Jarvis is installed, that it will be replaced
+     with your settings kept).
+   - **Options**: a desktop icon, and whether Jarvis starts with Windows. The Start menu entry is
+     always added.
+   - **Install** shows each step as it happens and checks the copied program byte for byte.
+   - **Finish** opens Jarvis.
+
+   It installs for your Windows user only, in `%LOCALAPPDATA%\Programs\Jarvis`. It needs no
+   administrator rights and adds no services.
+4. The first time Jarvis opens, it walks you through a short setup, once:
+   - **Control:** seeing the screen and using the mouse and keyboard are always on. You choose
+     whether it may send, delete, pay or close things; whether it may run PowerShell commands and
+     code; and whether it may look at windows that seem to contain passwords or keys.
    - **Voice:** allow the microphone if you want to talk to it.
    - **Models:** paste your API key. Jarvis asks the provider which AI models your key can use and
-     picks the best ones by itself.
-   - **Shortcuts:** the keys listed below. Leave **Install Jarvis for this user** and **Start with
-     Windows** on.
-4. Press **Grant and start**. Jarvis copies itself into your Programs folder, adds a Start menu and
-   desktop icon, and restarts from there. It never asks for permission again.
+     gives each job a model that suits it. You can change any of them right there. Keys already set
+     in Windows are listed with whether they work (for example "no credit").
+   - **Finish:** the shortcut keys. Press **Grant and start**. Jarvis never asks again.
 
-To remove it later: Windows **Settings > Apps > Jarvis > Uninstall**.
+To remove Jarvis: Windows **Settings > Apps > Jarvis > Uninstall**. Your settings stay in
+`%LOCALAPPDATA%\Jarvis` unless you delete that folder.
+
+For IT departments: `JarvisSetup.exe /S` installs silently (add `--no-desktop` or `--no-startup`), and
+`Jarvis.exe --uninstall --quiet` removes it silently. `Jarvis.exe` on its own also works without
+installing; its setup then offers to install it as the first step.
+
+If you open Jarvis while it is already running, the running window comes to the front.
 
 ## Use it
 
