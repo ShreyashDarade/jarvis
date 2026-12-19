@@ -1797,7 +1797,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         let fast = settings.fast_mode;
         app.net_at.store(now_ms(), Ordering::Relaxed);
         let t_call = Instant::now();
-        let pool = (spec.id == "openai" && settings.ws_mode).then(|| app.ws_pool.clone());
+        let pool = (spec.id == "openai" && settings.ws_mode && crate::providers::caps::get(spec.id, &m2.id).ws != Some(false)).then(|| app.ws_pool.clone());
         let task_id = task.id.clone();
         let stream = tokio::spawn(async move {
             let req = chat::Req { spec, key: key.clone(), model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700, fast };

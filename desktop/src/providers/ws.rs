@@ -94,12 +94,14 @@ fn body(r: &Req) -> Value {
         "input": [ { "type": "message", "role": "user", "content": content } ],
         "max_output_tokens": if reasoning { r.max_tokens * 3 } else { r.max_tokens },
     });
-    if reasoning {
-        b["reasoning"] = json!({ "effort": "none" });
+    let known = super::caps::get(r.spec.id, &r.model.id);
+    if reasoning && known.extras != Some(false) && known.effort.as_deref() != Some("off") {
+        b["reasoning"] = json!({ "effort": known.effort.as_deref().unwrap_or("none") });
     }
-    if r.fast {
+    if r.fast && known.fast != Some(false) {
         b["service_tier"] = json!("priority");
     }
+    b["prompt_cache_key"] = json!(format!("jarvis-{}", r.model.id));
     b
 }
 
@@ -159,6 +161,20 @@ pub async fn stream(pool: &Arc<Pool>, key: &str, r: &Req<'_>, tx: Sender<Ev>) ->
             }
             "error" | "response.failed" => {
                 let e = v.pointer("/error/message").or_else(|| v.pointer("/response/error/message")).and_then(Value::as_str).unwrap_or("request failed");
+                // Learn what the model refused, so the next call fits it (this one goes over HTTP).
+                let low = e.to_lowercase();
+                let (p, m) = (r.spec.id, r.model.id.as_str());
+                if !sent_text {
+                    if low.contains("service_tier") || low.contains("priority") {
+                        super::caps::learn(p, m, |c| c.fast = Some(false));
+                    } else if low.contains("reasoning") && low.contains("none") {
+                        super::caps::learn(p, m, |c| c.effort = Some("low".into()));
+                    } else if low.contains("reasoning") {
+                        super::caps::learn(p, m, |c| c.effort = Some("off".into()));
+                    } else if low.contains("not supported") || low.contains("unsupported") || low.contains("does not exist") {
+                        super::caps::learn(p, m, |c| c.ws = Some(false));
+                    }
+                }
                 return Err(WsError { err: anyhow!("OpenAI: {e}"), before_text: !sent_text });
             }
             _ => {}

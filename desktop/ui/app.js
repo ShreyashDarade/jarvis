@@ -369,7 +369,7 @@ function rolesRender(target = "roles") {
       }).join("");
       const pname = cur ? (all.find((m) => m.provider === cur.provider)?.pname || cur.provider) : "";
       const price = lab?.price ? `$${lab.price[0]} in · $${lab.price[1]} out /1M` : lab ? "price not published" : "";
-      body = `<select aria-label="${title} model">${opts}</select><span class="price">${esc([pname, price].filter(Boolean).join(" · "))}</span>`;
+      body = `<select aria-label="${title} model">${opts}</select><span class="price">${esc([pname, price].filter(Boolean).join(" · "))}</span>${lab?.adapt ? `<span class="adapt">Adapted: ${esc(lab.adapt)}</span>` : ""}`;
     } else {
       body = `<span class="none">${key === "stt" ? "needs OpenAI, Groq, Gemini or Mistral" : key === "tts" ? "needs an OpenAI key" : "add a key below"}</span>`;
     }

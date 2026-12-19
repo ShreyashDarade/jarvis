@@ -486,6 +486,7 @@ impl App {
             p.blocked = None;
         }
         self.probed.lock().remove(provider);
+        crate::providers::caps::forget_provider(provider);
         audit(json!({ "kind": "key_saved", "provider": provider, "models": models.len() }));
         crate::util::info("keys", format!("{provider}: key saved (DPAPI), {} models listed", models.len()));
         let mut st = self.provider_base_state(spec);
@@ -530,7 +531,12 @@ impl App {
         let s = self.settings.read().clone();
         let running = self.current.lock().as_ref().map(|c| c.id.clone());
         let label = |c: &Option<RoleChoice>| -> Value {
-            self.resolve(c).map(|r| json!({ "provider": r.spec.id, "provider_name": r.spec.name, "model": r.model.id, "label": r.model.label, "price": r.model.price })).unwrap_or(Value::Null)
+            self.resolve(c).map(|r| {
+                let id = r.model.id.to_lowercase();
+                let reasoning = r.model.effort || r.model.thinking_off || id.starts_with("gpt-5") || id.starts_with("gpt-6") || id.starts_with('o');
+                json!({ "provider": r.spec.id, "provider_name": r.spec.name, "model": r.model.id, "label": r.model.label, "price": r.model.price,
+                    "adapt": crate::providers::caps::describe(r.spec.id, &r.model.id, reasoning) })
+            }).unwrap_or(Value::Null)
         };
         json!({
             "version": VERSION,

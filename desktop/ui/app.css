@@ -354,3 +354,5 @@ html[data-view="pill"] .toast { bottom: auto; top: 50%; transform: translate(-50
 .keyline select { height: 40px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--paper-2); padding: 0 10px; }
 .setup-roles { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 18px; }
 .setup-roles:empty { display: none; }
+
+.role .adapt { display: block; margin-top: 6px; font: 11.5px/1.4 var(--mono); color: var(--teal); }

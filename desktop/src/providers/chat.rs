@@ -64,6 +64,11 @@ fn openai_body(r: &Req, o: Opts) -> Value {
         if o.fast && r.spec.id == "openai" {
             b["service_tier"] = json!("priority");
         }
+        // The fixed system prompt is the same on every call: a stable key keeps it in
+        // OpenAI's prompt cache (cached input is billed at a tenth and answers sooner).
+        if r.spec.id == "openai" {
+            b["prompt_cache_key"] = json!(format!("jarvis-{}", r.model.id));
+        }
         if r.spec.id == "openrouter" {
             b["reasoning"] = json!({ "enabled": false });
         }
@@ -158,7 +163,13 @@ pub async fn probe(http: &reqwest::Client, spec: &'static Spec, key: Option<Stri
 
 /// Streams one reply into `tx`. Returns when the reply ends or `tx` is dropped by the caller.
 pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Result<()> {
-    let mut opts = Opts { extras: true, effort: "none", fast: r.fast };
+    // Start from what this model is known to accept, so a refusal costs one call, once.
+    let known = super::caps::get(r.spec.id, &r.model.id);
+    let mut opts = Opts {
+        extras: known.extras != Some(false),
+        effort: if known.effort.as_deref() == Some("low") { "low" } else { "none" },
+        fast: r.fast && known.fast != Some(false),
+    };
     let resp = loop {
         let resp = request(http, &r, opts).send().await.map_err(|e| anyhow!("{}: {}", r.spec.name, short_err(&e)))?;
         if resp.status().is_success() {
@@ -170,16 +181,19 @@ pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Resul
         if status == 400 && opts.fast && !account && body.contains("service_tier") {
             crate::util::info("model", format!("{} has no Fast mode; using the standard tier", r.model.id));
             opts.fast = false;
+            super::caps::learn(r.spec.id, &r.model.id, |c| c.fast = Some(false));
             continue;
         }
         if status == 400 && opts.extras && !account && opts.effort == "none" && body.contains("reasoning_effort") {
             crate::util::info("model", format!("{} does not take reasoning_effort none; using low", r.model.id));
             opts.effort = "low";
+            super::caps::learn(r.spec.id, &r.model.id, |c| c.effort = Some("low".into()));
             continue;
         }
         if status == 400 && opts.extras && !account {
             crate::util::warn("model", format!("{} rejected optional fields, retrying plain: {}", r.model.id, crate::util::clip(&body, 200)));
             opts.extras = false;
+            super::caps::learn(r.spec.id, &r.model.id, |c| c.extras = Some(false));
             continue;
         }
         return Err(anyhow!("{} {status}: {}", r.spec.name, crate::util::clip(&error_message(&body), 260)));

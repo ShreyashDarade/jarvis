@@ -6,6 +6,7 @@ pub mod chat;
 pub mod voice;
 pub mod live_stt;
 pub mod ws;
+pub mod caps;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};

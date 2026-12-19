@@ -37,7 +37,8 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
         .map_err(|e| anyhow!("speech service: {e}"))?;
     let (mut up, mut down) = ws.split();
     let pause_ms: u64 = if app.settings.read().quick_endpoint { 300 } else { 450 };
-    let local_end = needs_local_endpoint(&model);
+    let local_end = match super::caps::get("openai", &model).server_vad { Some(v) => !v, None => needs_local_endpoint(&model) };
+    super::caps::learn("openai", &model, |c| c.server_vad = Some(!local_end));
     let turn = if local_end { Value::Null } else { json!({ "type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": pause_ms }) };
     let session = json!({ "type": "session.update", "session": { "type": "transcription", "audio": { "input": {
         "format": { "type": "audio/pcm", "rate": 24000 },
@@ -165,6 +166,12 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                         }
                         "error" => {
                             let m = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
+                            if m.to_lowercase().contains("turn detection is not supported") {
+                                // Learned: this model needs Jarvis to end each utterance. The next session does.
+                                super::caps::learn("openai", &model, |c| c.server_vad = Some(false));
+                                app.bus.emit("notice", json!({ "text": format!("{model} needs Jarvis to detect the end of speech; press the microphone again.") }));
+                                break;
+                            }
                             warn("voice", format!("speech service error: {}", clip(&m, 200)));
                             app.bus.emit("notice", json!({ "text": format!("Speech: {}", clip(&m, 120)) }));
                         }
