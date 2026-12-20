@@ -2744,7 +2744,7 @@ async fn verify_done(app: &Arc<App>, m: &Resolved, task: &str, history: &[String
     }
     let f2 = f.clone();
     let img = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, 1024, 70)).await.ok()?.ok()?.0;
-    let system = "You check whether an assistant finished a task on a Windows PC. Look at the screenshot taken just now. Reply YES or NO, then a reason of at most 15 words. Say NO only when the screenshot clearly shows the task is not done; if you cannot tell, say YES.";
+    let system = "You check whether an assistant finished a task on a Windows PC. Look at the screenshot taken just now. Reply YES or NO, then a reason of at most 15 words. Judge the result against everything the owner asked for: when only part of it is there (an outline without the filling, a grid without the coloured squares, some of the items but not all), say NO and name what is missing. When the screenshot clearly shows the whole result, or you cannot tell, say YES.";
     let text = format!("Task: {}\nSteps taken: {}\nThe assistant says: {}", clip(task, 500), history[history.len().saturating_sub(10)..].join("; "), clip(said, 200));
     match ask(app, m, system, &text, &[img], 40).await {
         Ok(r) => {
