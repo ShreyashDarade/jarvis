@@ -782,7 +782,7 @@ impl App {
     /// `fast`: billed at OpenAI's Fast mode rate, which its pricing page lists at twice Standard.
     pub fn add_usage(&self, m: &ModelInfo, input: u64, cached: u64, output: u64, fast: bool) -> f64 {
         let mult = if fast { 2.0 } else { 1.0 };
-        let usd = mult * m.price.map(|(i, o)| (input as f64 * i + cached as f64 * i * 0.1 + output as f64 * o) / 1e6).unwrap_or(0.0);
+        let usd = mult * m.price.map(|(i, o)| (input as f64 * i + cached as f64 * crate::providers::cached_price(&m.id, i) + output as f64 * o) / 1e6).unwrap_or(0.0);
         let mut c = self.cost.lock();
         c.calls += 1;
         c.input += input;

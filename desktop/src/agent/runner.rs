@@ -2592,7 +2592,16 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         let audio = u.pointer("/input_token_details/audio_tokens").and_then(Value::as_u64).unwrap_or(0);
                         if audio > 0 {
                             let (ain, _) = crate::providers::realtime_audio_price(&front_id);
-                            app.cost.lock().session_usd += audio as f64 * ain / 1e6;
+                            let usd = audio as f64 * ain / 1e6;
+                            let total = { let mut c = app.cost.lock(); c.session_usd += usd; c.session_usd };
+                            crate::util::info("cost", format!("{front_id} audio: {audio} audio tokens in = ${usd:.5}; session ${total:.4}"));
+                        }
+                        // Realtime screenshots are billed at the image rate, above the text rate.
+                        let images = u.pointer("/input_token_details/image_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        if images > 0 && front_id.starts_with("gpt-realtime") {
+                            let extra = images as f64 * (crate::providers::REALTIME_IMAGE_PRICE - m.model.price.map(|p| p.0).unwrap_or(4.0)).max(0.0) / 1e6;
+                            let total = { let mut c = app.cost.lock(); c.session_usd += extra; c.session_usd };
+                            crate::util::info("cost", format!("{front_id} images: {images} image tokens at the image rate, +${extra:.5}; session ${total:.4}"));
                         }
                         if inp + outp > 0 { app.add_usage(&m.model, inp.saturating_sub(cached).saturating_sub(audio), cached, outp, false); }
                         app.bus.emit("turn_end", json!({ "run": task.id, "turn": turns, "first_token_ms": first_out, "total_ms": t_resp.elapsed().as_millis() as u64 }));

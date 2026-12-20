@@ -158,6 +158,21 @@ pub fn price_for(id: &str) -> Option<(f64, f64)> {
     PRICES.iter().filter(|(p, _, _)| id.starts_with(p) && small(p) == small(id)).max_by_key(|(p, _, _)| p.len()).map(|(_, i, o)| (*i, *o))
 }
 
+/// USD per 1M cached (re-read) input tokens, from OpenAI's pricing page (2026-12-20). Models not
+/// listed here are taken at a tenth of their input price.
+const CACHED: &[(&str, f64)] = &[
+    ("gpt-6.2-sol", 0.10), ("gpt-6.1-terra", 0.05), ("gpt-6-luna", 0.01), ("gpt-5.4-nano", 0.02),
+    ("gpt-realtime", 0.40), ("gpt-realtime-2", 0.40), ("gpt-realtime-2.1", 0.40),
+];
+pub fn cached_price(id: &str, input: f64) -> f64 {
+    let id = id.rsplit('/').next().unwrap_or(id);
+    let small = |s: &str| s.contains("mini") || s.contains("nano");
+    CACHED.iter().filter(|(p, _)| id.starts_with(p) && small(p) == small(id)).max_by_key(|(p, _)| p.len()).map(|(_, c)| *c).unwrap_or(input * 0.1)
+}
+
+/// USD per 1M image input tokens on realtime models (text input is $4).
+pub const REALTIME_IMAGE_PRICE: f64 = 5.0;
+
 /// USD per minute of active audio for GPT-Live sessions, from OpenAI's pricing page.
 pub fn live_price_per_min(id: &str) -> Option<f64> {
     id.starts_with("gpt-live").then_some(0.05)

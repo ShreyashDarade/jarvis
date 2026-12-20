@@ -410,9 +410,9 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                                 // GPT-Live bills per minute of audio: counted per utterance.
                                 let secs = started_at.elapsed().as_secs_f64();
                                 if let (Kind::Live, Some(p)) = (kind, super::live_price_per_min(&front.model.id)) {
-                                    let mut c = app.cost.lock();
-                                    c.audio_s += secs;
-                                    c.session_usd += p * secs / 60.0;
+                                    let usd = p * secs / 60.0;
+                                    let total = { let mut c = app.cost.lock(); c.audio_s += secs; c.session_usd += usd; c.session_usd };
+                                    info("cost", format!("{} speech: {secs:.1} s at ${p}/min = ${usd:.5}; session ${total:.4}", front.model.id));
                                 }
                                 app.bus.emit("listening", json!({ "on": true, "speaking": false }));
                             }
