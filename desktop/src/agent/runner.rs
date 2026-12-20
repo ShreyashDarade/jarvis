@@ -569,6 +569,18 @@ impl Exec {
                 self.held.lock().release_all();
                 Ok("released all keys and buttons".into())
             }
+            Cmd::Open { target } if already_open(&target).is_some() => {
+                // The app is already open: its window comes to the front instead of a second copy
+                // (a run opened Paint three times and left two half-done drawings).
+                let w = already_open(&target).unwrap();
+                let h = w.hwnd;
+                if tokio::task::spawn_blocking(move || sys::activate(h)).await.unwrap_or(false) {
+                    self.target = h;
+                    Ok(format!("{} was already open: brought it to the front (press ctrl+n if a second window is really wanted)", clip(&w.title, 60)))
+                } else {
+                    Err(anyhow!("{} is open but could not be brought to the front", clip(&w.title, 60)))
+                }
+            }
             Cmd::Open { target } => {
                 let apps = self.app.apps.read().clone();
                 let t = target.clone();
@@ -2173,6 +2185,25 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     };
     drop(cap);
     (result.0, result.1, turn.min(max_turns))
+}
+
+/// The open window of the app `target` names, when `open` would start a second copy of it: the
+/// program's name matches, or the window title ends with the app's name ("chessboard.png - Paint").
+/// Websites, files, folders and Settings pages always open.
+fn already_open(target: &str) -> Option<sys::WinInfo> {
+    let t = target.trim().trim_matches('"');
+    if t.contains("://") || t.contains('\\') || t.contains('/') || t.contains(':') || t.contains('.') || t.is_empty() {
+        return None;
+    }
+    let squash = |x: &str| x.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let q = squash(t);
+    let ui = hooks::UI_HWND.load(Ordering::Relaxed);
+    let w = sys::find_window(t, ui)?;
+    let stem = squash(w.process.trim_end_matches(".exe"));
+    let title = w.title.to_lowercase();
+    let by_name = stem == q || (stem.len() > 2 && q.len() > 2 && (stem.starts_with(&q) || q.starts_with(&stem) || stem.ends_with(&q)));
+    let by_title = title.trim_end().ends_with(&format!("- {}", t.to_lowercase())) || title.trim_end().ends_with(&format!("\u{2014} {}", t.to_lowercase()));
+    (by_name || by_title).then_some(w)
 }
 
 /// One screen frame for a live session: the picture, how it maps to the screen, and (when asked
