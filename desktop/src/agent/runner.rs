@@ -237,6 +237,11 @@ struct Exec {
     helpers: Arc<Helpers>,
     /// Each step that ran, with its result (kept in the task history).
     steps: Vec<String>,
+    /// What the say lines told the owner, values from the screen filled in (for the checker).
+    told: Vec<String>,
+    /// Every say so far quoted values read from the screen's controls ({#N}), none of them
+    /// invented: such an answer is grounded and needs no checker look. None: nothing said yet.
+    grounded: Option<bool>,
     /// Command lines that redo this task without a model; `replayable` turns false when a step
     /// cannot be written down (a helper, a control with no name).
     recipe: Vec<String>,
@@ -595,14 +600,19 @@ impl Exec {
             Cmd::Open { target } => {
                 let apps = self.app.apps.read().clone();
                 let t = target.clone();
+                // What was in front before: a link opened in the browser already in front becomes
+                // a new tab of the same window, so its title changing is the sign it opened (waiting
+                // for a new window there cost the full 3 s on every search).
+                let before = sys::foreground().map(|w| (w.hwnd, w.title));
                 match tokio::task::spawn_blocking(move || crate::win::apps::open(&apps, &t)).await {
                     Ok(Ok(what)) => {
                         // The opened window becomes the new target once it appears.
-                        for _ in 0..30 {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        for _ in 0..60 {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                             if let Some(w) = sys::foreground() {
                                 let ui = hooks::UI_HWND.load(Ordering::Relaxed);
-                                if w.hwnd != ui && w.hwnd != self.target {
+                                let changed = match &before { Some((h, title)) => w.hwnd != *h || w.title != *title, None => true };
+                                if w.hwnd != ui && changed && !w.title.is_empty() {
                                     self.target = w.hwnd;
                                     break;
                                 }
@@ -633,7 +643,11 @@ impl Exec {
                 Ok("zoomed area will be attached next turn".into())
             }
             Cmd::Say { text } => {
+                let quotes = text.contains("{#");
                 let text = self.fill_reads(&text).await;
+                let ok = quotes && !text.contains("(could not read it)");
+                self.grounded = Some(self.grounded.unwrap_or(true) && ok);
+                self.told.push(clip(&text, 200));
                 self.app.bus.emit("say", json!({ "run": self.run, "text": text }));
                 Ok(format!("said \"{}\"", clip(&text, 120)))
             }
@@ -1278,9 +1292,17 @@ impl Exec {
 }
 
 /// The task asks Jarvis to change something (create, write, open, delete...), not just to answer.
+/// A finishing line that says its answer came from the screen or a search ("according to
+/// Google", "as shown"). When nothing on screen was touched in the run, only the checker's look
+/// at the screen can tell a read answer from a made-up one.
+fn cites_screen(summary: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"(?i)\b(google|search(ed)?|screen|shown|shows|displayed|according to|results?|tab|page|website|site|wikipedia)\b").unwrap()).is_match(summary)
+}
+
 fn asks_for_action(text: &str) -> bool {
     static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    R.get_or_init(|| regex::Regex::new(r"(?i)(create|make|write|save|open|close|delete|remove|recycle|copy|move|rename|type|paste|click|press|send|set|turn|start|run|install|snap|maximi[sz]e|minimi[sz]e|put|add|clear|replace|fill|enter|draw|mute|unmute|lock)").unwrap()).is_match(text)
+    R.get_or_init(|| regex::Regex::new(r"(?i)\b(create|make|write|save|open|close|delete|remove|recycle|copy|move|rename|type|paste|click|press|send|set|turn|start|run|install|snap|maximi[sz]e|minimi[sz]e|put|add|clear|replace|fill|enter|draw|mute|unmute|lock|search|google|find|look ?up|check|show|go to|navigate|browse|visit|play|download|upload|scroll|select|switch|zoom|print|calculate|compute)").unwrap()).is_match(text)
 }
 
 /// The program a window belongs to, for per-app notes. Store apps all run inside
@@ -1453,6 +1475,8 @@ pub async fn run(app: Arc<App>, mut task: Task, shared: Arc<RunShared>) {
         risk_model: if settings.risk_check { app.resolve(&settings.router) } else { None },
         helpers: Arc::new(Helpers::default()),
         steps: Vec::new(),
+        told: Vec::new(),
+        grounded: None,
         recipe: Vec::new(),
         replayable: true,
         all_displays: settings.all_displays,
@@ -1688,6 +1712,8 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     // stale refusals in a row the check gives way.
     let mut stale_streak = 0u32;
     let mut verified = false;
+    // Times the checker refused a done: after one, every later done is checked too.
+    let mut refusals = 0u32;
     let mut acted_any = false;
     // Clicks, typing and keys: work whose result only the screen shows. Window, file, clipboard
     // and volume commands are checked by Jarvis itself, so they need no second look.
@@ -2145,7 +2171,22 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         }
         // "Done" with nothing run at all, on a task that asks for an action, is a claim without
         // work: the model gets one more turn to actually do it.
-        if ex.done.is_some() && !empty_done_checked && ex.steps.iter().all(|s| s.starts_with("done") || s.starts_with("note") || s.starts_with("say")) && asks_for_action(&task.text) {
+        let empty_done = ex.done.is_some() && !acted_any && ex.steps.iter().all(|s| s.starts_with("done") || s.starts_with("note") || s.starts_with("say")) && asks_for_action(&task.text);
+        if ex.done.is_some() {
+            crate::util::debug("turn", format!("{} turn {turn}: done check: acted {acted_any}, ui {acted_ui}, asks action {} for {:?}, steps {:?}", task.id, asks_for_action(&task.text), task.text, ex.steps.iter().map(|s| clip(s, 40)).collect::<Vec<_>>()));
+        }
+        if empty_done && empty_done_checked {
+            if let (false, Some(fb)) = (used_fallback, fallback.as_ref()) {
+                ex.done = None;
+                crate::util::warn("turn", format!("{} turn {turn}: {} said done twice without doing the task; handing to {}", task.id, model.model.id, fb.model.id));
+                app.bus.emit("notice", json!({ "text": format!("Handing over to {} to finish", fb.model.id) }));
+                model = Resolved { spec: fb.spec, model: fb.model.clone(), key: fb.key.clone() };
+                used_fallback = true;
+                feedback.push("The previous model claimed this was done without doing it. Do the task now with commands on screen, read the answer from the screen, then done.".into());
+                continue;
+            }
+        }
+        if empty_done && !empty_done_checked {
             empty_done_checked = true;
             ex.done = None;
             crate::util::warn("turn", format!("{} turn {turn}: done without any command on an action task; asking again", task.id));
@@ -2160,12 +2201,33 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         }
         if let Some(s) = ex.done.take() {
             // A task that took several turns on screen gets a second look from the checker.
-            if settings.verify_done && !verified && turn >= 2 && acted_ui && task.mode == Mode::Auto {
+            // An answer citing the screen when nothing on screen was touched, unless every value
+            // it gave was read from the screen's own controls.
+            let unbacked = !acted_ui && cites_screen(&s) && asks_for_action(&task.text) && ex.grounded != Some(true);
+            if settings.verify_done && task.mode == Mode::Auto && (refusals > 0 || (!verified && ((turn >= 2 && acted_ui) || unbacked))) {
                 if let Some(m) = app.resolve(&settings.router) {
                     verified = true;
-                    match verify_done(app, &m, &task.text, &history, &s, &live).await {
+                    let words = if ex.told.is_empty() { s.clone() } else { format!("{} / final words: {}", ex.told.join(" / "), s) };
+                    match verify_done(app, &m, &task.text, &history, &words, &live).await {
                         Some(why) => {
+                            refusals += 1;
                             crate::util::warn("verify", format!("{} turn {turn}: checker says not done: {}", task.id, clip(&why, 120)));
+                            if refusals >= 2 {
+                                // Refused twice: this model is not getting there. The backup takes over
+                                // (its done is checked too); with no backup left, the task ends not done
+                                // instead of claiming work the screen does not show.
+                                if let (false, Some(fb)) = (used_fallback, fallback.as_ref()) {
+                                    crate::util::warn("verify", format!("{} done refused twice; handing from {} to {}", task.id, model.model.id, fb.model.id));
+                                    app.bus.emit("notice", json!({ "text": format!("Handing over to {} to finish", fb.model.id) }));
+                                    model = Resolved { spec: fb.spec, model: fb.model.clone(), key: fb.key.clone() };
+                                    used_fallback = true;
+                                    refusals = 1;
+                                    feedback.push(format!("The previous model said done twice and a checker looking at the screen disagreed: {why}. Do the task now on screen, read the answer from the screen, then done."));
+                                    need_look = true;
+                                    continue;
+                                }
+                                break ("error", format!("Not done: {}", clip(&why, 200)));
+                            }
                             app.bus.emit("line", json!({ "run": task.id, "turn": turn, "i": i, "text": "check done", "status": "error", "detail": format!("not done yet: {}", clip(&why, 100)) }));
                             feedback.push(format!("A checker looked at the screen after you said done and disagrees: {why}. Look again; finish the task, or say done with exactly what the screen shows."));
                             need_look = true;
@@ -2637,7 +2699,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                             let checker = if settings.verify_done && verify_left > 0 && ever_acted { app.resolve(&settings.router) } else { None };
                             if let Some(ck) = checker {
                                 let asked = shared.heard().unwrap_or_else(|| task.text.clone());
-                                if let Some(why) = verify_done(app, &ck, &asked, &ex.steps, &s, live).await {
+                                let words = if ex.told.is_empty() { s.clone() } else { format!("{} / final words: {}", ex.told.join(" / "), s) };
+                                if let Some(why) = verify_done(app, &ck, &asked, &ex.steps, &words, live).await {
                                     verify_left -= 1;
                                     // Refused twice: this model is not getting there. The task goes to the
                                     // stronger backup model instead of ending unfinished.
@@ -2805,8 +2868,8 @@ async fn verify_done(app: &Arc<App>, m: &Resolved, task: &str, history: &[String
     }
     let f2 = f.clone();
     let img = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, 1024, 70)).await.ok()?.ok()?.0;
-    let system = "You check whether an assistant finished a task on a Windows PC. Look at the screenshot taken just now. Reply YES or NO, then a reason of at most 15 words. Judge the result against everything the owner asked for: when only part of it is there (an outline without the filling, a grid without the coloured squares, some of the items but not all), say NO and name what is missing. When the screenshot clearly shows the whole result, or you cannot tell, say YES.";
-    let text = format!("Task: {}\nSteps taken: {}\nThe assistant says: {}", clip(task, 500), history[history.len().saturating_sub(10)..].join("; "), clip(said, 200));
+    let system = "You check whether an assistant finished a task on a Windows PC. Look at the screenshot taken just now. Reply YES or NO, then a reason of at most 15 words. Judge the result against everything the owner asked for: when only part of it is there (an outline without the filling, a grid without the coloured squares, some of the items but not all), say NO and name what is missing. When the owner asked to be told something (a number, name, time, price, answer), the assistant's words (its say steps or its final words) must state that answer itself; pointing at the screen without stating it is NO. When the screenshot clearly shows the whole result, or you cannot tell, say YES.";
+    let text = format!("Task: {}\nSteps taken: {}\nWhat the assistant told the owner, then its final words: {}", clip(task, 500), history[history.len().saturating_sub(10)..].join("; "), clip(said, 600));
     match ask(app, m, system, &text, &[img], 40).await {
         Ok(r) => {
             let r = r.trim().to_string();

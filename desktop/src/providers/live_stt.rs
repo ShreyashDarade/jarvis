@@ -25,6 +25,21 @@ fn needs_local_endpoint(model: &str) -> bool {
 }
 
 
+/// Names the transcriber should know: the installed apps (at most 100, short names first) and
+/// the sites people ask for most.
+fn vocabulary(app: &App) -> Vec<String> {
+    let mut names: Vec<String> = ["Jarvis", "Google", "YouTube", "Chrome", "Paint", "Calculator", "Notepad", "File Explorer", "Task Manager", "Settings"].iter().map(|s| s.to_string()).collect();
+    let mut apps: Vec<String> = app.apps.read().iter().map(|a| a.name.trim().to_string())
+        .filter(|n| (2..=28).contains(&n.chars().count()) && !n.to_lowercase().contains("uninstall") && !n.to_lowercase().contains("readme") && !n.to_lowercase().contains("help"))
+        .collect();
+    apps.sort_by_key(|n| n.len());
+    for n in apps {
+        if names.len() >= 100 { break; }
+        if !names.iter().any(|m| m.eq_ignore_ascii_case(&n)) { names.push(n); }
+    }
+    names
+}
+
 /// Opens a session and returns the sender for audio frames. Dropping the sender ends it.
 pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Sender<Vec<u8>>> {
     let t0 = std::time::Instant::now();
@@ -39,9 +54,17 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
     let local_end = match super::caps::get("openai", &model).server_vad { Some(v) => !v, None => needs_local_endpoint(&model) };
     super::caps::learn("openai", &model, |c| c.server_vad = Some(!local_end));
     let turn = if local_end { Value::Null } else { json!({ "type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": pause_ms }) };
+    // The words a command to this PC is likely to hold: the installed apps' names and a line on
+    // what is being said, so names are heard as names ("Paint", not "paint" the verb's lookalikes).
+    // gpt-live-transcribe takes both (checked against the service); other models get the model only.
+    let mut transcription = json!({ "model": model });
+    if model.contains("live-transcribe") {
+        transcription["prompt"] = json!("Spoken commands to Jarvis, an assistant that controls a Windows PC: open apps and websites, search Google or YouTube, click, type, draw in Paint, calculate.");
+        transcription["keywords"] = json!(vocabulary(&app));
+    }
     let session = json!({ "type": "session.update", "session": { "type": "transcription", "audio": { "input": {
         "format": { "type": "audio/pcm", "rate": 24000 },
-        "transcription": { "model": model },
+        "transcription": transcription,
         "turn_detection": turn,
         "noise_reduction": { "type": "near_field" }
     }}}});
