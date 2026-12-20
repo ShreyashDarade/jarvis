@@ -6,4 +6,5 @@ pub mod prompt;
 pub mod runner;
 pub mod safety;
 pub mod tools;
+pub mod early;
 pub mod todo;

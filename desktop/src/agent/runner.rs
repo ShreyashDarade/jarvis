@@ -242,6 +242,8 @@ struct Exec {
     /// Every say so far quoted values read from the screen's controls ({#N}), none of them
     /// invented: such an answer is grounded and needs no checker look. None: nothing said yet.
     grounded: Option<bool>,
+    /// Screen points the task clicked or dragged (the checker zooms in on them).
+    touched: Vec<(i32, i32)>,
     /// Command lines that redo this task without a model; `replayable` turns false when a step
     /// cannot be written down (a helper, a control with no name).
     recipe: Vec<String>,
@@ -451,6 +453,7 @@ impl Exec {
         let r: Result<String> = match cmd {
             Cmd::Click { button, count, .. } => {
                 let (x, y) = at.unwrap();
+                self.touched.push((x, y));
                 self.clear_point(x, y).await;
                 let b = btn(button);
                 let r = self.input(move |p, c, rep, h| input::click(x, y, b, count, p, c, rep, h)).await;
@@ -507,6 +510,7 @@ impl Exec {
                 if !self.within_scope(bx, by) {
                     return Outcome { status: Status::Denied, detail: "drag ends outside the bound app".into() };
                 }
+                self.touched.extend([(x1, y1), (bx, by)]);
                 self.clear_point(x1, y1).await;
                 self.input(move |p, c, rep, h| input::drag(x1, y1, bx, by, p, c, rep, h)).await.map(|_| format!("dragged to {bx},{by}"))
             }
@@ -1477,6 +1481,7 @@ pub async fn run(app: Arc<App>, mut task: Task, shared: Arc<RunShared>) {
         steps: Vec::new(),
         told: Vec::new(),
         grounded: None,
+        touched: Vec::new(),
         recipe: Vec::new(),
         replayable: true,
         all_displays: settings.all_displays,
@@ -1712,6 +1717,8 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     // stale refusals in a row the check gives way.
     let mut stale_streak = 0u32;
     let mut verified = false;
+    // The first picture of the task: the checker zooms in on what changed since.
+    let mut baseline: Option<Arc<Frame>> = None;
     // Times the checker refused a done: after one, every later done is checked too.
     let mut refusals = 0u32;
     let mut acted_any = false;
@@ -1787,7 +1794,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         };
         let text_only = !need_look && still && ex.inspect.is_none() && turn > 1;
         let t_ui = Instant::now();
-        let (frame, img, iw, ih) = if text_only {
+        let (frame, img, iw, ih): (Arc<Frame>, String, u32, u32) = if text_only {
             prev.clone().expect("text_only needs a previous frame")
         } else {
             // Capture, encode and read the controls at the same time.
@@ -1824,6 +1831,9 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             }
         };
         prev = Some((frame.clone(), img.clone(), iw, ih));
+        if baseline.is_none() {
+            baseline = Some(frame.clone());
+        }
         need_look = true;
         ex.map = Map { src: frame.raw.src, iw, ih, grid: model.model.coords_1000 };
         let mut images = if text_only { Vec::new() } else { vec![img.clone()] };
@@ -2208,7 +2218,9 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                 if let Some(m) = app.resolve(&settings.router) {
                     verified = true;
                     let words = if ex.told.is_empty() { s.clone() } else { format!("{} / final words: {}", ex.told.join(" / "), s) };
-                    match verify_done(app, &m, &task.text, &history, &words, &live).await {
+                    let added = shared.steering.lock().clone();
+                    let asked = if added.is_empty() { task.text.clone() } else { format!("{}\nAdded by the owner while it ran (part of the task): {}", task.text, added.join(" / ")) };
+                    match verify_done(app, &m, &asked, &history, &words, &live, baseline.clone(), ex.touched.clone()).await {
                         Some(why) => {
                             refusals += 1;
                             crate::util::warn("verify", format!("{} turn {turn}: checker says not done: {}", task.id, clip(&why, 120)));
@@ -2237,7 +2249,12 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                     }
                 }
             }
-            break ("done", if s.trim().is_empty() { "Done.".into() } else { s });
+            // The owner said more while the task was finishing ("then make them bold"): it goes on
+            // in this task, while what it made is still open, instead of as a task after it.
+            if shared.steer_seq.load(Ordering::SeqCst) == steer_seen {
+                break ("done", if s.trim().is_empty() { "Done.".into() } else { s });
+            }
+            crate::util::info("turn", format!("{} turn {turn}: new words arrived as it finished; carrying on with them", task.id));
         }
         if shared.steer_seq.load(Ordering::SeqCst) != steer_seen {
             steer_seen = shared.steer_seq.load(Ordering::SeqCst);
@@ -2700,7 +2717,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                             if let Some(ck) = checker {
                                 let asked = shared.heard().unwrap_or_else(|| task.text.clone());
                                 let words = if ex.told.is_empty() { s.clone() } else { format!("{} / final words: {}", ex.told.join(" / "), s) };
-                                if let Some(why) = verify_done(app, &ck, &asked, &ex.steps, &words, live).await {
+                                if let Some(why) = verify_done(app, &ck, &asked, &ex.steps, &words, live, None, ex.touched.clone()).await {
                                     verify_left -= 1;
                                     // Refused twice: this model is not getting there. The task goes to the
                                     // stronger backup model instead of ending unfinished.
@@ -2850,7 +2867,8 @@ async fn replay(app: &Arc<App>, task: &Task, ex: &mut Exec, r: &memory::Routine,
 
 /// The checker looks at the settled screen and says whether the task is done. Some(reason) when
 /// it is clearly not; None when it is, or when it cannot tell (the actor's word stands).
-async fn verify_done(app: &Arc<App>, m: &Resolved, task: &str, history: &[String], said: &str, live: &Arc<Live>) -> Option<String> {
+#[allow(clippy::too_many_arguments)]
+async fn verify_done(app: &Arc<App>, m: &Resolved, task: &str, history: &[String], said: &str, live: &Arc<Live>, base: Option<Arc<Frame>>, touched: Vec<(i32, i32)>) -> Option<String> {
     let t = Instant::now();
     // Let the last action's result draw before looking.
     let mut f = live.frame()?;
@@ -2867,13 +2885,36 @@ async fn verify_done(app: &Arc<App>, m: &Resolved, task: &str, history: &[String
         }
     }
     let f2 = f.clone();
-    let img = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, 1024, 70)).await.ok()?.ok()?.0;
-    let system = "You check whether an assistant finished a task on a Windows PC. Look at the screenshot taken just now. Reply YES or NO, then a reason of at most 15 words. Judge the result against everything the owner asked for: when only part of it is there (an outline without the filling, a grid without the coloured squares, some of the items but not all), say NO and name what is missing. When the owner asked to be told something (a number, name, time, price, answer), the assistant's words (its say steps or its final words) must state that answer itself; pointing at the screen without stating it is NO. When the screenshot clearly shows the whole result, or you cannot tell, say YES.";
+    // The whole screen, and the area that changed during the task at full size: small details
+    // (bold letters, a thin shadow, one colour) are lost when the screen is shrunk.
+    let (img, zoom) = tokio::task::spawn_blocking(move || {
+        let whole = capture::encode(&f2.raw, None, 1024, 70).ok().map(|e| e.0);
+        // Where the task clicked and dragged (screen points, into this picture's pixels); else
+        // the area that changed since the task's first picture.
+        let src = f2.raw.src;
+        let pts: Vec<(i32, i32)> = touched.iter().map(|(x, y)| (x - src.left, y - src.top)).filter(|(x, y)| *x >= 0 && *y >= 0 && *x < f2.raw.w as i32 && *y < f2.raw.h as i32).collect();
+        let around = (!pts.is_empty()).then(|| {
+            let (l, t) = (pts.iter().map(|p| p.0).min().unwrap(), pts.iter().map(|p| p.1).min().unwrap());
+            let (r, b) = (pts.iter().map(|p| p.0).max().unwrap(), pts.iter().map(|p| p.1).max().unwrap());
+            let (cx, cy) = ((l + r) / 2, (t + b) / 2);
+            let (hw, hh) = (((r - l) / 2 + 120).max(200), ((b - t) / 2 + 120).max(140));
+            Rect { left: (cx - hw).max(0), top: (cy - hh).max(0), right: (cx + hw).min(f2.raw.w as i32), bottom: (cy + hh).min(f2.raw.h as i32) }
+        });
+        let zoom = around.or_else(|| base.as_ref().and_then(|b| capture::changed_box(&b.raw, &f2.raw))).filter(|r| {
+            (r.w() as i64 * r.h() as i64) < (f2.raw.w as i64 * f2.raw.h as i64) * 6 / 10
+        }).and_then(|r| capture::encode(&f2.raw, Some(r), 1024, 88).ok().map(|e| e.0));
+        (whole, zoom)
+    }).await.ok()?;
+    let img = img?;
+    let mut images = vec![img];
+    if let Some(z) = zoom { images.push(z); }
+    let system = "You check whether an assistant finished a task on a Windows PC. Look at the screenshot taken just now. Reply YES or NO, then a reason of at most 15 words. Judge the result against everything the owner asked for: when only part of it is there (an outline without the filling, a grid without the coloured squares, some of the items but not all), say NO and name what is missing. When the owner asked to be told something (a number, name, time, price, answer), the assistant's words (its say steps or its final words) must state that answer itself; pointing at the screen without stating it is NO. A second picture, when there is one, is the area that changed during the task at full size: for how something looks (bold, colour, a shadow, size, font, position), say YES only when that picture clearly shows it, and NO when it does not. Otherwise, when the screenshot clearly shows the whole result, or you cannot tell, say YES.";
     let text = format!("Task: {}\nSteps taken: {}\nWhat the assistant told the owner, then its final words: {}", clip(task, 500), history[history.len().saturating_sub(10)..].join("; "), clip(said, 600));
-    match ask(app, m, system, &text, &[img], 40).await {
+    let pictures = images.len();
+    match ask(app, m, system, &text, &images, 40).await {
         Ok(r) => {
             let r = r.trim().to_string();
-            crate::util::info("verify", format!("checker {} answered \"{}\" in {} ms", m.model.id, clip(&r, 100), t.elapsed().as_millis()));
+            crate::util::info("verify", format!("checker {} answered \"{}\" in {} ms ({pictures} picture(s))", m.model.id, clip(&r, 100), t.elapsed().as_millis()));
             r.to_uppercase().starts_with("NO").then(|| r[2..].trim_start_matches([',', '.', ':', ' ', '-']).to_string())
         }
         Err(e) => {

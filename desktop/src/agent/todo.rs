@@ -156,10 +156,36 @@ async fn say(app: &Arc<App>, text: String, from: &'static str, mode: Option<Mode
         notice(app, "Not doing that; carrying on with the rest.".into());
         return None;
     }
+    // "…and then search Google for the capital of Japan" went to the list a moment ago, and now
+    // "And tell me the answer": the rest of that item's sentence, not a change to the running task.
+    if low.starts_with("and ") && crate::app::queued_words(&text).is_none() {
+        if let Some(item) = just_added() {
+            let mut q = app.queue.lock();
+            if let Some(slot) = q.iter_mut().rev().find(|i| **i == item) {
+                let mut c = text.chars();
+                let tail = match c.next() { Some(f) => f.to_lowercase().collect::<String>() + c.as_str(), None => String::new() };
+                *slot = format!("{} {}", slot.trim_end_matches(['.', ' ']), tail);
+                let now = slot.clone();
+                drop(q);
+                remember_added(Some(&now));
+                info("todo", format!("joined to the waiting \"{}\"", clip(&now, 120)));
+                notice(app, format!("Updated: {}", clip(&now, 90)));
+                app.queue_changed();
+                return None;
+            }
+        }
+    }
     if let Some(rest) = crate::app::queued_words(&text) {
+        // "Then make them bold" works on what the running task is making: the sorter decides
+        // whether it changes that task (a separate task after it would redo or undo its work).
+        if refers_back(&rest) {
+            sort(app, &text, &run_id).await;
+            return None;
+        }
         let parts = split_tasks(&rest);
         info("todo", format!("added to the end: {}", parts.iter().map(|p| format!("\"{}\"", clip(p, 80))).collect::<Vec<_>>().join(", ")));
         notice(app, format!("Added: {}", clip(&parts.join("; "), 90)));
+        remember_added(parts.last());
         app.queue.lock().extend(parts);
         return None;
     }
@@ -236,6 +262,7 @@ async fn sort(app: &Arc<App>, text: &str, run_id: &str) {
         "add" => {
             let parts = split_tasks(&what);
             notice(app, format!("Added: {}", clip(&parts.join("; "), 90)));
+            remember_added(parts.last());
             app.queue.lock().extend(parts);
         }
         _ => {
@@ -254,7 +281,46 @@ async fn sort(app: &Arc<App>, text: &str, run_id: &str) {
 
 /// One instruction may hold several tasks: "open Calculator, then open Paint, and also check the
 /// weather" is three. A single task with "and" in it ("open Paint and draw a chessboard") is not split.
+/// The item last put at the end of the to-do list, and when.
+fn last_added() -> &'static parking_lot::Mutex<Option<(std::time::Instant, String)>> {
+    static L: std::sync::OnceLock<parking_lot::Mutex<Option<(std::time::Instant, String)>>> = std::sync::OnceLock::new();
+    L.get_or_init(|| parking_lot::Mutex::new(None))
+}
+
+fn remember_added(item: Option<&String>) {
+    *last_added().lock() = item.map(|i| (std::time::Instant::now(), i.clone()));
+}
+
+/// The item added in the last 5 seconds, if any: words right after it may finish its sentence.
+fn just_added() -> Option<String> {
+    last_added().lock().as_ref().filter(|(t, _)| t.elapsed() < std::time::Duration::from_secs(5)).map(|(_, i)| i.clone())
+}
+
+/// Words that point at what an earlier step made ("make them bold", "add a shadow to it").
+pub fn refers_back(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .any(|w| matches!(w.to_lowercase().as_str(), "it" | "them" | "its" | "their" | "these" | "those" | "it's"))
+}
+
+/// One instruction split into tasks; a part that refers back to the one before it stays with it
+/// ("write ABCD, then make them bold" is one job: done apart, the second redoes the first).
 pub fn split_tasks(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in split_parts(text) {
+        match out.last_mut() {
+            Some(prev) if refers_back(&p) => {
+                let mut c = p.chars();
+                let p = match c.next() { Some(f) => f.to_lowercase().collect::<String>() + c.as_str(), None => p };
+                prev.push_str(", then ");
+                prev.push_str(&p);
+            }
+            _ => out.push(p),
+        }
+    }
+    out
+}
+
+fn split_parts(text: &str) -> Vec<String> {
     const SEPS: &[&str] = &[", and then ", ". and then ", " and then ", ", then ", ". then ", "; then ", ", after that ", ". after that ", " and after that ", ", and also ", ". also ", ", also ", " and also ", ". next, ", "; "];
     let mut parts = vec![text.trim().to_string()];
     for sep in SEPS {

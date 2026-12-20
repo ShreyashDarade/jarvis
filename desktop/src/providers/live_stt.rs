@@ -75,6 +75,9 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     tokio::spawn(async move {
         let mut partial = String::new();
+        // Each utterance's words so far, by its item id: clauses start from these while the
+        // owner is still talking (agent/early.rs).
+        let mut heard_so_far: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut bytes_sent: u64 = 0;
         let mut speech_at: Option<std::time::Instant> = None;
         let (mut in_speech, mut quiet_since): (bool, Option<std::time::Instant>) = (false, None);
@@ -185,16 +188,25 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             app.bus.emit("listening", json!({ "on": true, "speaking": false }));
                         }
                         k if k.ends_with("input_audio_transcription.delta") => {
-                            partial.push_str(v["delta"].as_str().unwrap_or(""));
+                            let d = v["delta"].as_str().unwrap_or("");
+                            partial.push_str(d);
                             app.bus.emit("transcript", json!({ "partial": partial }));
+                            if let Some(item) = v["item_id"].as_str() {
+                                let so_far = heard_so_far.entry(item.to_string()).or_default();
+                                so_far.push_str(d);
+                                crate::agent::early::on_partial(&app, item, so_far.trim_start());
+                            }
                         }
                         k if k.ends_with("input_audio_transcription.completed") => {
                             let text = v["transcript"].as_str().unwrap_or("").trim().to_string();
+                            let item = v["item_id"].as_str().unwrap_or("").to_string();
+                            heard_so_far.remove(&item);
                             partial.clear();
                             let spoke = speech_at.take().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
                             charge(&app, &model, bytes_sent);
                             bytes_sent = 0;
                             if text.is_empty() {
+                                crate::agent::early::forget(&item);
                                 // Sound but no words: say so, so the owner knows to try again.
                                 if spoke > 600 {
                                     app.bus.emit("notice", json!({ "text": "Didn't catch that. Say it again." }));
@@ -205,7 +217,11 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             app.bus.emit("transcript", json!({ "final": text, "model": model }));
                             // Every sentence is an instruction: it starts, or goes into the to-do list
                             // (a fragment first waits for the rest of its sentence).
-                            app.spoken(text);
+                            // Clauses that already started while the owner talked are not passed on again.
+                            let rest = crate::agent::early::on_final(&item, &text);
+                            if !rest.is_empty() {
+                                app.spoken(rest);
+                            }
                             if closing.is_some() {
                                 break;
                             }

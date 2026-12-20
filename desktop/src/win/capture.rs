@@ -108,6 +108,36 @@ fn to_rgb(raw: &Raw, crop: Option<Rect>) -> RgbImage {
 }
 
 /// JPEG, long edge at most `max_edge`. Returns (base64, width, height).
+/// The area that differs between two pictures of the same region (padded), in pixel
+/// coordinates of the picture; None when they differ in size or barely at all.
+pub fn changed_box(a: &Raw, b: &Raw) -> Option<Rect> {
+    if a.w != b.w || a.h != b.h || a.bgra.len() != b.bgra.len() {
+        return None;
+    }
+    let (w, h) = (a.w as usize, a.h as usize);
+    let (mut l, mut t, mut r, mut btm, mut n) = (usize::MAX, usize::MAX, 0usize, 0usize, 0u32);
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let i = (y * w + x) * 4;
+            let d = (0..3).map(|k| (a.bgra[i + k] as i32 - b.bgra[i + k] as i32).abs()).max().unwrap_or(0);
+            if d > 40 {
+                n += 1;
+                l = l.min(x); t = t.min(y); r = r.max(x); btm = btm.max(y);
+            }
+        }
+    }
+    if n < 20 {
+        return None;
+    }
+    let pad = 30i32;
+    Some(Rect {
+        left: (l as i32 - pad).max(0),
+        top: (t as i32 - pad).max(0),
+        right: (r as i32 + pad).min(w as i32),
+        bottom: (btm as i32 + pad).min(h as i32),
+    })
+}
+
 pub fn encode(raw: &Raw, crop: Option<Rect>, max_edge: u32, quality: u8) -> Result<(String, u32, u32)> {
     let mut img = to_rgb(raw, crop);
     let (w, h) = img.dimensions();
