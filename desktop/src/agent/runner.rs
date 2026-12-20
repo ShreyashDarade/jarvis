@@ -1493,6 +1493,8 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     }
     // A spoken request heard by a realtime or live session: that session already has the words
     // and the screen, and is answering; this task carries out what it asks.
+    // Set when the live model could not finish: the backup model takes the task from where it is.
+    let mut escalated: Option<String> = None;
     if let Some(link) = voice {
         let live = Arc::new(Live { latest: Mutex::new(None), scope: Mutex::new(scope_of(ex.target)), seq: AtomicU64::new(0), alive: AtomicBool::new(true) });
         let l2 = live.clone();
@@ -1504,11 +1506,23 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             }
         }
         let _guard = StopCap(live.clone());
-        return live_session(app, task, shared, ex, settings, &scope_of, started, &live, link).await;
+        let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, link).await;
+        if r.0 != "escalate" {
+            return r;
+        }
+        escalated = Some(r.1);
     }
+    // A spoken task handed over carries on with what the owner actually said.
+    let spoken;
+    let task: &Task = if escalated.is_some() {
+        spoken = Task { id: task.id.clone(), text: shared.heard().unwrap_or_else(|| task.text.clone()), mode: task.mode, target: task.target.clone(), voice: None };
+        &spoken
+    } else {
+        task
+    };
     // A saved routine runs its steps without a model; if one no longer works, the model takes over.
     let mut routine_note: Option<String> = None;
-    if task.mode == Mode::Auto {
+    if task.mode == Mode::Auto && escalated.is_none() {
         if let Some(r) = memory::match_routine(&task.text) {
             match replay(app, task, ex, &r, scope_of(ex.target)).await {
                 Ok(()) => {
@@ -1523,7 +1537,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         }
     }
     // Instant commands: no model, no screenshot.
-    if !matches!(task.mode, Mode::Guide) && routine_note.is_none() {
+    if !matches!(task.mode, Mode::Guide) && routine_note.is_none() && escalated.is_none() {
         let scope = scope_of(ex.target);
         let center = ((scope.w() / 2) as f64, (scope.h() / 2) as f64);
         if let Some(cmds) = super::instant::parse(&task.text, center) {
@@ -1602,20 +1616,35 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     // With a live model chosen, the task goes into its live session: the screen streams in and
     // each command runs as it streams out. Only without one (no OpenAI key, Only this PC, or the
     // session cannot be reached before anything was done) does the step loop below run.
-    if task.mode == Mode::Auto {
+    if task.mode == Mode::Auto && escalated.is_none() {
         if let Some(link) = app.attach_live().await {
             let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, link).await;
-            if r.0 != "error" || ex.acted {
+            if r.0 == "escalate" {
+                escalated = Some(r.1);
+            } else if r.0 != "error" || ex.acted {
                 drop(cap);
                 return r;
+            } else {
+                crate::util::warn("live", format!("{} live session failed before acting ({}); using the step loop", task.id, clip(&r.1, 120)));
             }
-            crate::util::warn("live", format!("{} live session failed before acting ({}); using the step loop", task.id, clip(&r.1, 120)));
         }
     }
 
     let mut retried = false;
     let mut history: Vec<String> = Vec::new();
     let mut feedback: Vec<String> = routine_note.into_iter().collect();
+    if let Some(why) = &escalated {
+        // The live model could not finish: the backup takes over, step by step, from here.
+        let from = model.model.id.clone();
+        if let Some(f) = fallback.take() {
+            model = f;
+            used_fallback = true;
+        }
+        crate::util::warn("live", format!("{} handed from {from} to {} because {}", task.id, model.model.id, clip(why, 120)));
+        app.bus.emit("notice", json!({ "text": format!("Handing over to {} to finish", model.model.id) }));
+        feedback.push(format!("A faster model started this task and could not finish it ({why}). Steps it already took: {}. Look at the screen now, keep what is done, undo nothing that is right, and finish the task in the same window.",
+            clip(&ex.steps.join("; "), 1500)));
+    }
     // The last failed or refused command, until a later command succeeds. A task never ends as
     // done while one is open: the model may not claim work that did not happen.
     let mut unresolved: Option<String> = None;
@@ -2550,6 +2579,12 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                                 let asked = shared.heard().unwrap_or_else(|| task.text.clone());
                                 if let Some(why) = verify_done(app, &ck, &asked, &ex.steps, &s, live).await {
                                     verify_left -= 1;
+                                    // Refused twice: this model is not getting there. The task goes to the
+                                    // stronger backup model instead of ending unfinished.
+                                    if verify_left == 0 {
+                                        crate::util::warn("live", format!("{} done refused twice by the checker: {}", task.id, clip(&why, 120)));
+                                        break ("escalate", why);
+                                    }
                                     crate::util::warn("live", format!("{} done refused by the checker: {}", task.id, clip(&why, 120)));
                                     app.bus.emit("notice", json!({ "text": format!("Not done yet: {}", clip(&why, 100)) }));
                                     if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), &format!("Not done yet: {why}. The owner asked: {asked}. Finish it, then read the result from the screen. "), item_ev).await {
@@ -2577,7 +2612,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         }
                         if acted_in_resp { idle_replies = 0 } else { idle_replies += 1 }
                         if idle_replies >= 2 {
-                            break (if said.trim().is_empty() { "error" } else { "done" }, if said.trim().is_empty() { "The live model stopped acting.".into() } else { clip(said.trim(), 300) });
+                            if said.trim().is_empty() { break ("escalate", "it stopped acting".into()); }
+                            break ("done", clip(said.trim(), 300));
                         }
                         said.clear();
                         acted_in_resp = false;
@@ -2607,7 +2643,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 if ending.is_some() && ((!still_talking(app) && !responding) || ending_since.elapsed() > Duration::from_secs(6)) {
                     break ending.take().unwrap();
                 }
-                if turns >= settings.max_turns.clamp(1, 60) * 2 { break ("limit", "Stopped: the live session reached its step limit.".into()); }
+                if turns >= settings.max_turns.clamp(1, 60) * 2 { break ("escalate", "it reached its step limit".into()); }
                 if started.elapsed().as_secs() > settings.max_seconds as u64 { break ("limit", format!("Stopped after {} seconds.", settings.max_seconds)); }
                 if settings.cost_cap_usd > 0.0 && app.cost.lock().session_usd >= settings.cost_cap_usd { break ("stopped", "Stopped: spending cap reached.".into()); }
                 // The owner took over: cancel the answer in progress, wait until they are done.
