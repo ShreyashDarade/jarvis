@@ -85,6 +85,13 @@ pub fn open(apps: &[StartApp], target: &str) -> Result<String, String> {
         }
         return if shell_open(t) { Ok(format!("Settings ({page})")) } else { Err(format!("could not open {t}")) };
     }
+    // Named shell folders: "shell:RecycleBinFolder", "shell:Downloads", "shell:Startup".
+    if let Some(name) = t.strip_prefix("shell:") {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+            return Err("not a named shell folder".into());
+        }
+        return if shell_open(t) { Ok(format!("the {name} folder")) } else { Err(format!("Windows has no folder {t}")) };
+    }
     // A real path on disk wins over a link guess ("report.pdf" is a file, not a website).
     let looks_path = t.contains('\\') || t.contains('/') && !t.contains("://") || t.starts_with('~') || t.starts_with('%') || (t.len() > 2 && t.as_bytes()[1] == b':');
     let file_ext = std::path::Path::new(t).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();

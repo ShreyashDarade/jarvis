@@ -37,6 +37,13 @@ pub enum Kind {
     Live,
 }
 
+/// GPT-Live keeps every item of a session (at most 128 items and 4 MB, its error says), so its
+/// frames are smaller and it gets no frames while idle: one as the owner starts to speak, then the
+/// task's frames. Frames past this budget are left out until the next session.
+pub const LIVE_FRAME: (u32, u8) = (768, 60);
+const LIVE_BUDGET_BYTES: usize = 3_400_000;
+const LIVE_BUDGET_ITEMS: usize = 100;
+
 /// Frames kept in the conversation; older ones are deleted.
 const FRAME_WINDOW: usize = 3;
 /// A session older than this, or one whose context grew past `ROTATE_TOKENS`, is replaced between tasks.
@@ -294,6 +301,8 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     info("live", format!("{kind:?} hub ready for {}", front.model.id));
 
+    // What this GPT-Live session holds so far (items added, their size).
+    let (mut held_items, mut held_bytes) = (0usize, 0usize);
     macro_rules! ensure_open {
         () => {
             if sess.is_none() {
@@ -304,6 +313,8 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                             if kind == Kind::Live { format!(" (hands work to {})", actor.model.id) } else { String::new() }, t0.elapsed().as_millis()));
                         frames.ids.lock().clear();
                         ctx_tokens = 0;
+                        held_items = 0;
+                        held_bytes = 0;
                         sess = Some(Session { up, down, actor, opened: Instant::now() });
                     }
                     Err(e) => {
@@ -316,12 +327,23 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
     }
     macro_rules! send {
         ($m:expr) => {
-            if let Some(s) = sess.as_mut() {
-                if s.up.send(Message::Text($m.into())).await.is_err() {
+            let m: String = $m;
+            let mut skip = false;
+            if kind == Kind::Live && m.starts_with("{\"type\":\"response.item.create\"") || kind == Kind::Live && m.contains("\"type\":\"response.item.create\"") {
+                if m.contains("input_image") && (held_items >= LIVE_BUDGET_ITEMS || held_bytes + m.len() > LIVE_BUDGET_BYTES) {
+                    crate::util::debug("live", format!("frame left out: the session holds {held_items} items, {held_bytes} bytes"));
+                    skip = true;
+                } else {
+                    held_items += 1;
+                    held_bytes += m.len();
+                }
+            }
+            if !skip { if let Some(s) = sess.as_mut() {
+                if s.up.send(Message::Text(m.into())).await.is_err() {
                     warn("live", "the session closed while sending");
                     sess = None;
                 }
-            }
+            } }
         };
     }
 
@@ -329,6 +351,7 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
         // A task that ended drops its receiver. A long or large session is replaced between tasks.
         if route.as_ref().is_some_and(|r| r.is_closed()) {
             route = None;
+            heard.clear();
             last_used = Instant::now();
             // A GPT-Live session that has carried a task stops hearing new speech (seen in
             // Jarvis's tests), so each request gets a fresh one; a realtime session is kept
@@ -369,7 +392,8 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                                     shooting = true;
                                     let (a, t) = (app.clone(), shot_tx.clone());
                                     tokio::spawn(async move {
-                                        let f = crate::agent::runner::frame_now(&a, None, true).await;
+                                        let (edge, q) = if kind == Kind::Live { LIVE_FRAME } else { (1024, 70) };
+                                        let f = crate::agent::runner::frame_now(&a, None, true, edge, q).await;
                                         let _ = t.send((f, true)).await;
                                     });
                                 }
@@ -516,11 +540,11 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
             _ = tick.tick() => {
                 // Live video while the owner is present: a frame whenever the screen changed, at most
                 // about two a second. During a task the task streams frames with their controls.
-                if has_sess && mic_on && route.is_none() && !shooting && app.current.lock().is_none() && last_sent.elapsed() > Duration::from_millis(500) {
+                if kind == Kind::Realtime && has_sess && mic_on && route.is_none() && !shooting && app.current.lock().is_none() && last_sent.elapsed() > Duration::from_millis(500) {
                     shooting = true;
                     let (a, t, prev) = (app.clone(), shot_tx.clone(), last_frame.as_ref().map(|f| f.thumb.clone()));
                     tokio::spawn(async move {
-                        let f = crate::agent::runner::frame_now(&a, prev, false).await;
+                        let f = crate::agent::runner::frame_now(&a, prev, false, 1024, 70).await;
                         let _ = t.send((f, false)).await;
                     });
                 }

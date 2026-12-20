@@ -2192,7 +2192,7 @@ pub struct PreFrame {
 
 /// The working screen now (the one a task would start on). With `prev`, None when the picture has
 /// not changed since that thumbnail; with `elements`, the controls of the window in front.
-pub async fn frame_now(app: &Arc<App>, prev: Option<Vec<u8>>, elements: bool) -> Option<PreFrame> {
+pub async fn frame_now(app: &Arc<App>, prev: Option<Vec<u8>>, elements: bool, edge: u32, quality: u8) -> Option<PreFrame> {
     let a = app.clone();
     let shot = tokio::task::spawn_blocking(move || {
         let ui = hooks::UI_HWND.load(Ordering::Relaxed);
@@ -2209,7 +2209,7 @@ pub async fn frame_now(app: &Arc<App>, prev: Option<Vec<u8>>, elements: bool) ->
                 return None;
             }
         }
-        let (jpeg, iw, ih) = capture::encode(&raw, None, 1024, 70).ok()?;
+        let (jpeg, iw, ih) = capture::encode(&raw, None, edge, quality).ok()?;
         let title = sys::info(sys::hwnd(target)).map(|w| format!("{} \"{}\"", w.process, clip(&w.title, 80))).unwrap_or_else(|| "none".into());
         Some((jpeg, src, iw, ih, thumb, target, title))
     })
@@ -2335,7 +2335,9 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     async fn frame_item(app: &Arc<App>, ex: &mut Exec, live: &Arc<Live>, scope: Rect, extra: &str, item_ev: &str) -> Option<(Value, u64, Vec<u8>)> {
         let f = live.frame()?;
         let f2 = f.clone();
-        let (img, iw, ih) = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, 1024, 70)).await.ok()?.ok()?;
+        // GPT-Live sessions keep every frame (4 MB in all), so theirs are smaller.
+        let (edge, q) = if item_ev == "response.item.create" { crate::providers::front::LIVE_FRAME } else { (1024, 70) };
+        let (img, iw, ih) = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, edge, q)).await.ok()?.ok()?;
         ex.els = if ex.target != 0 { app.uia.snapshot(ex.target, scope).await } else { Vec::new() };
         ex.map = Map { src: f.raw.src, iw, ih, grid: false };
         ex.seen = tokio::task::spawn_blocking(sys::all_window_ids).await.unwrap_or_default();
@@ -2388,6 +2390,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     let mut acted_in_resp = false;
     let mut line_no = 0usize;
     let mut calls: std::collections::HashMap<String, Call> = std::collections::HashMap::new();
+    // How often each aimed command (a click at a place) ran in this task.
+    let mut aimed: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     // A spoken task about to end while the owner is still talking (they paused mid-sentence and
     // the model answered the first half) waits: the rest of the sentence comes to this task.
     let mut ending: Option<(&'static str, String)> = None;
@@ -2434,6 +2438,16 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                                 c.out.push(format!("Stopped: \"{}\" came nine times in a row. Look at the new frame and check what each one did before repeating it.", clip(&line, 60)));
                                 c.stop = true;
                                 break;
+                            }
+                            if parsed.as_ref().is_some_and(|cmd| cmd.positional()) {
+                                let n = aimed.entry(line.trim().to_string()).or_insert(0);
+                                *n += 1;
+                                if *n > 3 {
+                                    crate::util::warn("live", format!("{} stopped: \"{}\" a fourth time in this task", task.id, clip(&line, 40)));
+                                    c.out.push(format!("Stopped: \"{}\" has already run three times in this task without getting anywhere. Do not repeat it. Say what you see and what is in the way, or ask the owner.", clip(&line, 60)));
+                                    c.stop = true;
+                                    break;
+                                }
                             }
                             if let (Some(after), Some(cmd)) = (c.reshaped.clone(), parsed.as_ref()) {
                                 if cmd.positional() {
@@ -2594,7 +2608,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 // Live video: a frame goes in whenever the screen changed by itself (a page
                 // loading, a dialog appearing), at most about twice a second.
                 if let Some(f) = live.frame() {
-                    if f.seq != sent_seq && sent_at.elapsed() > Duration::from_millis(500) && capture::changed_frac(&f.thumb, &sent_thumb) > 0.02 {
+                    let gap = if item_ev == "response.item.create" { 2000 } else { 500 };
+                    if f.seq != sent_seq && sent_at.elapsed() > Duration::from_millis(gap) && capture::changed_frac(&f.thumb, &sent_thumb) > 0.02 {
                         if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The screen changed: ", item_ev).await {
                             link.send_frame(item).await;
                             crate::util::debug("live", format!("{} frame #{seq} streamed in", task.id));

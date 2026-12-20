@@ -189,6 +189,8 @@ fn main() {
         .with_always_on_top(true)
         .with_resizable(false)
         .with_inner_size(LogicalSize::new(PILL.0, PILL.1))
+        // The page's own colour, so the window never shows white before (or without) the page.
+        .with_background_color((18, 21, 22, 255))
         .with_visible(false)
         .build(&event_loop)
         .expect("window");
@@ -260,6 +262,7 @@ fn main() {
                     }
                     let _ = webview.evaluate_script("window.jarvisView && window.jarvisView('pill')");
                     window.set_visible(true);
+                    let _ = webview.set_visible(true);
                 }
                 UiCmd::Expand => {
                     expanded = true;
@@ -267,23 +270,31 @@ fn main() {
                     place(&window, CONSOLE, false);
                     let _ = webview.evaluate_script("window.jarvisView && window.jarvisView('console')");
                     window.set_visible(true);
+                    let _ = webview.set_visible(true);
                     window.set_focus();
                 }
-                UiCmd::Hide => window.set_visible(false),
+                UiCmd::Hide => {
+                    window.set_visible(false);
+                    let _ = webview.set_visible(false);
+                }
                 UiCmd::Focus => {
                     window.set_visible(true);
+                    let _ = webview.set_visible(true);
                     window.set_minimized(false);
                     window.set_focus();
                     let _ = webview.evaluate_script("window.jarvisFocus && window.jarvisFocus()");
                 }
                 UiCmd::Show => {
                     window.set_visible(true);
+                    let _ = webview.set_visible(true);
                 }
                 UiCmd::Toggle => {
                     if window.is_visible() && window.is_focused() {
                         window.set_visible(false);
+                        let _ = webview.set_visible(false);
                     } else {
                         window.set_visible(true);
+                    let _ = webview.set_visible(true);
                         window.set_focus();
                         let _ = webview.evaluate_script("window.jarvisFocus && window.jarvisFocus()");
                     }
