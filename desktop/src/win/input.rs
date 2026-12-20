@@ -263,8 +263,11 @@ pub fn vk_named(name: &str) -> Option<VIRTUAL_KEY> {
         "browserforward" => VK_BROWSER_FORWARD,
         "browserrefresh" => VK_BROWSER_REFRESH,
         "browserhome" => VK_BROWSER_HOME,
-        "multiply" | "numpad*" => VK_MULTIPLY,
-        "add" | "numpad+" => VK_ADD,
+        // Symbols as models write them for Calculator and arithmetic: the numeric-pad keys type the
+        // same characters in a text field.
+        "multiply" | "numpad*" | "*" | "×" | "times" => VK_MULTIPLY,
+        "add" | "numpad+" | "+" => VK_ADD,
+        "÷" => VK_DIVIDE,
         "subtract" | "numpad-" => VK_SUBTRACT,
         "divide" | "numpad/" => VK_DIVIDE,
         "decimal" | "numpad." => VK_DECIMAL,

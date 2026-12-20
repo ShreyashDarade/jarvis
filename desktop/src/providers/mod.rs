@@ -555,9 +555,10 @@ pub fn default_stt<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
     let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.stt).collect();
     pick(&v, STT_PREF, None)
 }
-/// The live model: gpt-realtime-2.1 hears, sees and acts in one session; in Jarvis's spoken tests
-/// it ran its first command 1.0-1.8 s after speech ended and was right 3 times out of 3.
-const LIVE_PREF: &[&str] = &["gpt-realtime-2.1", "gpt-realtime-2", "gpt-live-1.2", "gpt-realtime", "gpt-live-1.1"];
+/// The live model. In Jarvis's spoken comparison (the same 8 tasks on each), gpt-live-1.2 handing
+/// the work to the acting model finished in a median 7.8 s for $0.07 with better answers;
+/// gpt-realtime-2.1 acted 0.1 s sooner but took 13.1 s and $0.86, and three answers came back empty.
+const LIVE_PREF: &[&str] = &["gpt-live-1.2", "gpt-live-1.1", "gpt-realtime-2.1", "gpt-realtime-2", "gpt-realtime"];
 pub fn default_live<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
     let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.realtime || m.live).collect();
     if v.is_empty() {

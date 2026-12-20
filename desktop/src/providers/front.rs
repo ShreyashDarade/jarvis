@@ -361,6 +361,7 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                         if (sum / n as f64).sqrt() > 0.012 {
                             if !in_speech {
                                 in_speech = true;
+                                app.speaking.store(true, Ordering::SeqCst);
                                 started_at = Instant::now();
                                 app.bus.emit("listening", json!({ "on": true, "speaking": true }));
                                 // The screen as the owner starts to speak, with its controls.
@@ -378,6 +379,8 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                             let q = *quiet_since.get_or_insert_with(Instant::now);
                             if q.elapsed().as_millis() >= pause_ms {
                                 in_speech = false;
+                                app.speaking.store(false, Ordering::SeqCst);
+                                app.spoke_at.store(crate::util::now_ms(), Ordering::SeqCst);
                                 quiet_since = None;
                                 spoke_end = Some(q);
                                 // GPT-Live bills per minute of audio: counted per utterance.
@@ -403,6 +406,7 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                     Cmd::MicOff => {
                         mic_on = false;
                         in_speech = false;
+                        app.speaking.store(false, Ordering::SeqCst);
                         pending.clear();
                         if kind == Kind::Realtime { send!(json!({ "type": "input_audio_buffer.clear" }).to_string()); }
                         app.bus.emit("listening", json!({ "on": false }));

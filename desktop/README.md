@@ -218,7 +218,7 @@ GDI screen copy, DWM, `Windows.Media.Ocr` (text recognition), SAPI 5.4 in-proces
 | Acts | `gpt-6.1-terra` (Fast mode) | Responses API over WebSocket (`wss://api.openai.com/v1/responses`), HTTP Chat Completions as fallback |
 | Backup | `gpt-6.2-sol` | same |
 | Checks (done, risky steps) | `gpt-5.4-nano` | Chat Completions |
-| Live model | `gpt-realtime-2.1`: hears, sees and acts in one session (`gpt-live-1.2` and `-1.1` hand the work with the frames to **Acts**). Your words are shown by `gpt-live-transcribe` inside the session | Realtime WebSocket `/v1/realtime?model=` (server end-of-speech detection), or `/v1/live/sessions` with Responses delegation |
+| Live model | `gpt-live-1.2`: hears you and hands the work with the frames to **Acts** (in a spoken comparison it finished tasks in 7.8 s against 13.1 s, at a twelfth of the cost); `gpt-realtime-2.1` hears, sees and acts in one session. Your words are shown by `gpt-live-transcribe` inside the session | Realtime WebSocket `/v1/realtime?model=` (server end-of-speech detection), or `/v1/live/sessions` with Responses delegation |
 | Words, without a live model | `gpt-live-transcribe` (also `gpt-transcribe`, `gpt-realtime-whisper`, Groq, Gemini and Mistral speech models) | Realtime transcription WebSocket, `/v1/audio/transcriptions` |
 | Speaks (only with Speak replies on; off by default) | `gpt-4o-mini-tts` | `/v1/audio/speech` |
 

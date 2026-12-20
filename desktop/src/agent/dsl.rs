@@ -129,6 +129,26 @@ impl Cmd {
             || matches!(self, Cmd::Sys(Sys::WinFocus { .. } | Sys::ShowDesktop | Sys::FileReveal { .. } | Sys::Lock))
             || matches!(self, Cmd::Sys(Sys::WinState { op: crate::win::control::WinOp::Close | crate::win::control::WinOp::Minimize, .. }))
     }
+    /// Aims at a place on the last screenshot: an element number or coordinates. After the screen
+    /// changes, such a line may hit the wrong thing.
+    pub fn positional(&self) -> bool {
+        matches!(self, Cmd::Click { .. } | Cmd::ClickEl { .. } | Cmd::Move { .. } | Cmd::Drag { .. } | Cmd::Scroll { .. } | Cmd::TypeEl { .. }
+            | Cmd::FocusEl { .. } | Cmd::SetEl { .. } | Cmd::ScrollEl { .. } | Cmd::ReadEl { .. } | Cmd::PointEl { .. })
+    }
+    /// Changes what is on screen enough that element numbers and coordinates from before may now
+    /// point elsewhere: a big change, or a key that closes, switches, submits or reloads
+    /// (anything with Ctrl, Alt or Win; Enter, Esc, Tab, F5).
+    pub fn reshapes(&self) -> bool {
+        self.big_change()
+            || match self {
+                Cmd::Press { keys } => keys.iter().any(|k| {
+                    let k = k.to_lowercase();
+                    k.contains("ctrl") || k.contains("control") || k.contains("alt") || k.contains("win") || k.contains("cmd")
+                        || matches!(k.as_str(), "enter" | "return" | "esc" | "escape" | "tab" | "f5")
+                }),
+                _ => false,
+            }
+    }
     /// Acts on what is on screen, so the next turn needs a fresh look. File, clipboard and volume
     /// commands change nothing visible: after them the screen need not be watched or re-sent.
     pub fn on_screen(&self) -> bool {

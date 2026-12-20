@@ -117,7 +117,7 @@ and Jarvis changes every request to fit that model:
 | Acts | looks at the screen and decides each step | `gpt-6.1-terra` |
 | Backup | takes over if the first model fails | `gpt-6.2-sol` |
 | Checks | double-checks that a task is really finished, and rates risky steps | `gpt-5.4-nano` |
-| Live model | hears you and watches the screen in one open session, and acts (see below) | `gpt-realtime-2.1` |
+| Live model | hears you and watches the screen in one open session, and acts (see below) | `gpt-live-1.2` |
 | Speaks | reads answers aloud, only if you turn on **Speak replies** (off by default: answers are text) | `gpt-4o-mini-tts` |
 
 **How Jarvis works: one live stream.** Like Skydive, Jarvis keeps one session open with the live
@@ -132,12 +132,16 @@ model and runs three streams through it at the same time:
 Spoken and typed requests go into the same session, and you can keep talking while it works. A
 small checker model looks at the screen before any task counts as done.
 
-| Live model card | How it acts | Measured: "calculate 64 times 12 and tell me the answer" |
+| Live model card | How it acts | Same 8 spoken tasks on each (Calculator, Google, Settings) |
 |---|---|---|
-| Realtime (`gpt-realtime-2.1`, `-2`, `-mini`) | hears you and sees the screen itself | spoken twice in one session: first command 1.1–1.3 s after you stop, answer at 5.0–5.3 s, right both times. Typed "12 plus 30": first command 1.6 s, right |
-| Live (`gpt-live-1.2`, `-1.1`) | hears you, then hands the work and the frames to the **Acts** model | first command 1.4 s, answer at 6.8 s, right |
+| Live (`gpt-live-1.2`, `-1.1`), the default | hears you, then hands the work and the frames to the **Acts** model | first command 1.37 s, whole task 7.8 s (medians), $0.07 for all 8, answers right in 7 of 8 |
+| Realtime (`gpt-realtime-2.1`, `-2`, `-mini`) | hears you and sees the screen itself | first command 1.25 s, whole task 13.1 s, $0.86 for all 8; three tasks came back with no answer |
 
-The times are from single test runs with a synthetic voice in a quiet room, measured from the end
+Over 20 spoken tasks on the installed build (GPT-Live with gpt-6-luna), your words showed 0.95 s
+after you stopped, the first command ran at 1.47 s and a task took 12.4 s (medians). Typed, over
+20 other tasks, the first command ran at 2.0 s and a task took 12.6 s.
+
+All times are from test runs with a synthetic voice in a quiet room, measured from the end
 of the recording. Only when none of your keys offers a live model (an Anthropic- or Gemini-only
 key, or **Only this PC**) does Jarvis fall back to the older loop: one screenshot and one request
 per step, with speech turned into words first.

@@ -76,6 +76,10 @@ pub struct App {
     /// The live hub for the chosen live model: one open session with the screen and the
     /// microphone streaming in and actions streaming out.
     pub hub: Mutex<Option<providers::front::Hub>>,
+    /// The owner is speaking now (the hub's local level), and when they last stopped (ms since the
+    /// epoch). A spoken task does not end while the owner is still talking.
+    pub speaking: std::sync::atomic::AtomicBool,
+    pub spoke_at: std::sync::atomic::AtomicU64,
 }
 
 /// Speech to text for any audio Jarvis hears (the microphone upload, the computer's sound):
@@ -145,6 +149,8 @@ impl App {
             queue: Mutex::new(Default::default()),
             ws_pool: Arc::new(Default::default()),
             hub: Mutex::new(None),
+            speaking: std::sync::atomic::AtomicBool::new(false),
+            spoke_at: std::sync::atomic::AtomicU64::new(0),
         })
     }
 

@@ -2310,6 +2310,11 @@ struct Call {
     out: Vec<String>,
     acted: bool,
     stop: bool,
+    /// A line in this call changed the screen's layout (closed a tab, pressed Enter, opened an app).
+    reshaped: Option<String>,
+    /// The previous line and how many times in a row it came.
+    last: String,
+    same: u32,
 }
 
 /// The live loop, Jarvis's way of working whenever a live model is chosen. The task has the hub's
@@ -2383,11 +2388,20 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     let mut acted_in_resp = false;
     let mut line_no = 0usize;
     let mut calls: std::collections::HashMap<String, Call> = std::collections::HashMap::new();
+    // A spoken task about to end while the owner is still talking (they paused mid-sentence and
+    // the model answered the first half) waits: the rest of the sentence comes to this task.
+    let mut ending: Option<(&'static str, String)> = None;
+    let mut ending_since = Instant::now();
+    let still_talking = |app: &Arc<App>| app.speaking.load(Ordering::SeqCst) || crate::util::now_ms().saturating_sub(app.spoke_at.load(Ordering::SeqCst)) < 700;
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     let result = loop {
         tokio::select! {
             msg = link.recv() => {
-                let Some(v) = msg else { break ("error", "The live session closed.".to_string()) };
+                let Some(v) = msg else { break ending.take().unwrap_or(("error", "The live session closed.".to_string())) };
+                if ending.is_some() && matches!(v["type"].as_str().unwrap_or(""), "response.created" | "response.output_text.delta" | "response.function_call_arguments.delta" | "response.function_call_arguments.done") {
+                    crate::util::info("live", format!("{} the owner kept talking; carrying on with the rest", task.id));
+                    ending = None;
+                }
                 match v["type"].as_str().unwrap_or("") {
                     "response.output_text.delta" => {
                         first_out.get_or_insert(t_resp.elapsed().as_millis());
@@ -2409,6 +2423,26 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                             let line = lines[c.ran].clone();
                             c.ran += 1;
                             if line.trim().is_empty() { continue; }
+                            // A line aimed at an element number or coordinates, after an earlier line
+                            // of this call changed the layout, would hit what was there before. The
+                            // call stops here; the model sees the new frame and goes on from it.
+                            let parsed = dsl::parse(&line).and_then(|r| r.ok());
+                            // The same command over and over in one call is a loop, not a plan.
+                            if line.trim() == c.last { c.same += 1 } else { c.same = 1; c.last = line.trim().to_string(); }
+                            if c.same > 8 {
+                                crate::util::warn("live", format!("{} stopped the call: \"{}\" nine times in a row", task.id, clip(&line, 40)));
+                                c.out.push(format!("Stopped: \"{}\" came nine times in a row. Look at the new frame and check what each one did before repeating it.", clip(&line, 60)));
+                                c.stop = true;
+                                break;
+                            }
+                            if let (Some(after), Some(cmd)) = (c.reshaped.clone(), parsed.as_ref()) {
+                                if cmd.positional() {
+                                    crate::util::info("live", format!("{} stopped the call before \"{}\": \"{}\" changed the screen", task.id, clip(&line, 40), clip(&after, 40)));
+                                    c.out.push(format!("Stopped before \"{}\": \"{}\" changed the screen, so element numbers and positions from the old frame no longer hold. Look at the new frame, then continue with the rest of the task.", clip(&line, 60), clip(&after, 60)));
+                                    c.stop = true;
+                                    break;
+                                }
+                            }
                             if !ever_acted {
                                 // End of speech (or of the request) to the first command running.
                                 let ms = t_resp.elapsed().as_millis() as u64;
@@ -2420,6 +2454,9 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                             acted_in_resp = true;
                             let (acted, took_over) = live_line(app, &task.id, ex, turns + 1, line_no, &line, &mut c.out).await;
                             line_no += 1;
+                            if acted && parsed.as_ref().is_some_and(|cmd| cmd.reshapes()) {
+                                c.reshaped = Some(line.clone());
+                            }
                             c.acted |= acted;
                             c.stop |= took_over;
                         }
@@ -2479,7 +2516,9 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                                     continue;
                                 }
                             }
-                            break ("done", if s.trim().is_empty() { "Done.".into() } else { s });
+                            let r = ("done", if s.trim().is_empty() { "Done.".to_string() } else { s });
+                            if is_voice && still_talking(app) { ending = Some(r); ending_since = Instant::now(); continue; }
+                            break r;
                         }
                         if !said.trim().is_empty() {
                             app.bus.emit("say", json!({ "run": task.id, "text": said.trim() }));
@@ -2487,7 +2526,9 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         // A question answered in words, or nothing that asked for work.
                         if !ever_acted {
                             let s = said.trim();
-                            break ("done", if s.is_empty() { if is_voice { "Heard nothing to do.".into() } else { "Nothing to do.".into() } } else { clip(s, 300) });
+                            let r = ("done", if s.is_empty() { if is_voice { "Heard nothing to do.".to_string() } else { "Nothing to do.".to_string() } } else { clip(s, 300) });
+                            if is_voice && still_talking(app) { ending = Some(r); ending_since = Instant::now(); said.clear(); continue; }
+                            break r;
                         }
                         if acted_in_resp { idle_replies = 0 } else { idle_replies += 1 }
                         if idle_replies >= 2 {
@@ -2516,6 +2557,11 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
             }
             _ = tick.tick() => {
                 if ex.stopped() { let r = shared.reason.lock().clone(); break ("stopped", if r.is_empty() { "Stopped.".into() } else { format!("Stopped: {r}.") }); }
+                // The owner finished talking and the model has nothing more: the task ends now.
+                // (At most 6 s: a noisy room should not hold a finished task open.)
+                if ending.is_some() && ((!still_talking(app) && !responding) || ending_since.elapsed() > Duration::from_secs(6)) {
+                    break ending.take().unwrap();
+                }
                 if turns >= settings.max_turns.clamp(1, 60) * 2 { break ("limit", "Stopped: the live session reached its step limit.".into()); }
                 if started.elapsed().as_secs() > settings.max_seconds as u64 { break ("limit", format!("Stopped after {} seconds.", settings.max_seconds)); }
                 if settings.cost_cap_usd > 0.0 && app.cost.lock().session_usd >= settings.cost_cap_usd { break ("stopped", "Stopped: spending cap reached.".into()); }
