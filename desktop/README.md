@@ -21,7 +21,9 @@ which Windows 10 and 11 already include; Jarvis checks for it at start and says 
 3. **Models.** Paste any API key (pick the provider if Jarvis cannot tell it from the key): OpenAI,
    Anthropic, Gemini, OpenRouter, Groq, xAI, Mistral or DeepSeek. Ollama and LM Studio on this PC
    need no key. Jarvis lists the models your key can use, gives each role a model that suits it, and
-   shows the five roles with pickers right in setup. Before using a key it makes one tiny real call,
+   shows the five roles as model cards right in setup. Each card shows what that model can do and
+   only the settings it takes (reasoning level, Fast mode, connection, cache). Every request
+   follows the card. Before using a key it makes one tiny real call,
    so a key that cannot pay (no credit) is shown as refused and passed over.
 
 Opening Jarvis again while it runs brings the running window forward. Uninstall from Settings >
@@ -93,6 +95,25 @@ Tried and measured, not made the default:
 - Windows' own speech recognition: 0.85 s for 3 s of audio and less accurate than the cloud
   transcription (0.41 s); it stays the fallback for no key and "Only this PC".
 - OpenAI's semantic end-of-speech detection: 0.61 s, slower than the silence timer.
+
+**How each request fits the model.** A model's profile comes from what its provider lists (Anthropic's
+effort and thinking capabilities, OpenRouter's supported parameters) and from its family's published
+API (GPT-5 and GPT-6 take reasoning levels; GPT-4.x takes none). Your choices on its card are layered
+on top, and so is anything the model refused before (kept in `model_caps.json`). From that, each call
+gets:
+
+- **Reasoning:** `reasoning_effort` (Chat Completions), `reasoning.effort` (Responses and Realtime),
+  `output_config.effort` with adaptive thinking (Anthropic), or `thinkingLevel` / `thinkingBudget`
+  (Gemini). When the model takes no reasoning setting, nothing is sent.
+- **Output room:** more for higher reasoning levels.
+- **Fast mode** (`service_tier`), only on models that take it.
+- **Caching:** `prompt_cache_key` (OpenAI) or a cache breakpoint (Anthropic).
+
+**Voice by card.** With a realtime or live card, the microphone streams to that session. A
+screenshot of the working screen goes in as you start to speak. The first sign of an answer starts a
+task, which takes the session over: it runs each `act` call, sends back the results and new
+screenshots, and has the checker confirm "done" before it stands. A fresh session opens for the
+next request.
 
 **Live session (beta, Settings).** One realtime connection per task (`gpt-realtime-2.1`): the screen
 streams in as it changes and actions stream out, the closest a public API comes to a continuous
@@ -187,7 +208,7 @@ GDI screen copy, DWM, `Windows.Media.Ocr` (text recognition), SAPI 5.4 in-proces
 | Acts | `gpt-6.1-terra` (Fast mode) | Responses API over WebSocket (`wss://api.openai.com/v1/responses`), HTTP Chat Completions as fallback |
 | Backup | `gpt-6.2-sol` | same |
 | Checks (done, risky steps) | `gpt-5.4-nano` | Chat Completions |
-| Hears you | `gpt-4o-mini-transcribe` (measured fastest of five, all equally accurate; the newer `gpt-transcribe`, `gpt-live-transcribe` and `gpt-realtime-whisper` work too: for the last two, which do not detect the end of speech, Jarvis ends each utterance after a 0.45 s pause) | Realtime transcription WebSocket (`/v1/realtime?intent=transcription`), `/v1/audio/transcriptions` |
+| Hears you | `gpt-live-transcribe` (heard every test request down to 10% volume). Any card fits here. A transcription model gives words, then **Acts** works from screenshots. For `gpt-live-transcribe` and `gpt-realtime-whisper`, which do not detect the end of speech themselves, Jarvis ends each utterance after a 0.45 s pause. A realtime model hears and sees in one session and acts itself. A live model hands the work and a screenshot to **Acts** | Realtime transcription WebSocket (`/v1/realtime?intent=transcription`), `/v1/audio/transcriptions`. Realtime: `/v1/realtime?model=` with server end-of-speech detection. Live: `/v1/live/sessions` with Responses delegation |
 | Speaks (only with Speak replies on; off by default) | `gpt-4o-mini-tts` | `/v1/audio/speech` |
 | Live session (beta) | `gpt-realtime-2.1` | Realtime WebSocket |
 

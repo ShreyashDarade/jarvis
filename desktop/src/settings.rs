@@ -36,6 +36,21 @@ pub struct RoleChoice {
     pub model: String,
 }
 
+/// The owner's choices for one model, set on its card in Models. Unset fields follow the model's
+/// profile (its fastest reasoning level, Fast mode and the persistent connection when it takes
+/// them, cached instructions on).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ModelPref {
+    /// Reasoning ("thinking") level; must be one the model takes.
+    pub reasoning: Option<String>,
+    pub fast: Option<bool>,
+    /// OpenAI: the persistent WebSocket (true) or plain HTTP (false).
+    pub ws: Option<bool>,
+    /// Keep the fixed instructions in the provider's prompt cache.
+    pub cache: Option<bool>,
+}
+
 /// What Jarvis may do, chosen once at setup.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 #[serde(default)]
@@ -110,6 +125,8 @@ pub struct Settings {
     pub local_only: bool,
     /// When set, file commands change files only inside this folder (reading stays possible anywhere).
     pub workspace: String,
+    /// Per-model choices, keyed "provider/model".
+    pub model_prefs: BTreeMap<String, ModelPref>,
 }
 
 impl Default for Settings {
@@ -144,6 +161,7 @@ impl Default for Settings {
             quick_endpoint: false,
             update_url: String::new(),
             local_only: false,
+            model_prefs: BTreeMap::new(),
         }
     }
 }

@@ -410,7 +410,7 @@ impl App {
             changed |= d != s.fallback;
             s.fallback = d;
         }
-        if !self.exists(&s.stt, |m| m.stt) {
+        if !self.exists(&s.stt, |m| m.stt || m.realtime || m.live) {
             let d = providers::default_stt(&refs).and_then(choice);
             changed |= d != s.stt;
             s.stt = d;
@@ -432,18 +432,35 @@ impl App {
         }
     }
 
-    /// The newest realtime model the OpenAI key unlocks (for the live session mode).
+    /// The realtime model for the live session mode: the one chosen on the "Hears you" card when
+    /// it is a realtime model, else the newest full (not mini) realtime model the key unlocks.
     pub fn realtime_model(&self) -> Option<Resolved> {
         let spec = providers::spec("openai")?;
         if self.settings.read().local_only {
             return None;
         }
+        if let Some(r) = self.resolve(&self.settings.read().stt).filter(|r| r.model.realtime) {
+            return Some(r);
+        }
         let key = self.keys.read().get("openai")?;
         let cat = self.catalog.read();
         let p = cat.get("openai").filter(|p| p.ok && p.blocked.is_none())?;
         // The newest undated release: "gpt-realtime-2.1" over "gpt-realtime-2" and "gpt-realtime".
-        let m = p.models.iter().filter(|m| m.realtime && !m.id.contains("-20")).max_by(|a, b| a.id.cmp(&b.id))?.clone();
+        let m = p.models.iter().filter(|m| m.realtime && !m.id.contains("-20") && !m.id.contains("mini")).max_by(|a, b| a.id.cmp(&b.id))?.clone();
         Some(Resolved { spec, model: m, key: Some(key) })
+    }
+
+    /// How the microphone is wired, from the model on the "Hears you" card.
+    pub fn voice_front(&self) -> Option<(providers::front::Kind, Resolved)> {
+        let r = self.resolve(&self.settings.read().stt)?;
+        r.key.as_ref()?;
+        if r.model.realtime {
+            Some((providers::front::Kind::Realtime, r))
+        } else if r.model.live {
+            Some((providers::front::Kind::Live, r))
+        } else {
+            None
+        }
     }
 
     pub fn resolve(&self, c: &Option<RoleChoice>) -> Option<Resolved> {
@@ -457,11 +474,25 @@ impl App {
         Some(Resolved { spec, model, key: self.keys.read().get(&c.provider) })
     }
 
+    /// Every provider with its models; each model carries its card (what it can do, how Jarvis
+    /// calls it, what the owner chose).
     pub fn catalog_json(&self) -> Value {
         let cat = self.catalog.read();
+        let settings = self.settings.read().clone();
         let list: Vec<Value> = providers::SPECS
             .iter()
-            .map(|s| cat.get(s.id).map(|p| serde_json::to_value(p).unwrap_or(Value::Null)).unwrap_or_else(|| serde_json::to_value(self.provider_base_state(s)).unwrap()))
+            .map(|s| match cat.get(s.id) {
+                Some(p) => {
+                    let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
+                    if let Some(ms) = v.get_mut("models").and_then(Value::as_array_mut) {
+                        for (mv, m) in ms.iter_mut().zip(p.models.iter()) {
+                            mv["profile"] = providers::profile::card(m, &settings);
+                        }
+                    }
+                    v
+                }
+                None => serde_json::to_value(self.provider_base_state(s)).unwrap(),
+            })
             .collect();
         json!(list)
     }
@@ -532,10 +563,8 @@ impl App {
         let running = self.current.lock().as_ref().map(|c| c.id.clone());
         let label = |c: &Option<RoleChoice>| -> Value {
             self.resolve(c).map(|r| {
-                let id = r.model.id.to_lowercase();
-                let reasoning = r.model.effort || r.model.thinking_off || id.starts_with("gpt-5") || id.starts_with("gpt-6") || id.starts_with('o');
                 json!({ "provider": r.spec.id, "provider_name": r.spec.name, "model": r.model.id, "label": r.model.label, "price": r.model.price,
-                    "adapt": crate::providers::caps::describe(r.spec.id, &r.model.id, reasoning) })
+                    "kind": crate::providers::profile::kind(&r.model), "adapt": crate::providers::profile::summary(&r.model, &s) })
             }).unwrap_or(Value::Null)
         };
         json!({
@@ -552,7 +581,9 @@ impl App {
             "roles": { "actor": s.actor, "fallback": s.fallback, "router": s.router, "stt": s.stt, "tts": s.tts },
             "role_labels": { "actor": label(&s.actor), "fallback": label(&s.fallback), "router": label(&s.router), "stt": label(&s.stt), "tts": label(&s.tts) },
             "hooks_ok": hooks::HOOKS_OK.load(Ordering::Relaxed),
-            "live_voice": s.stt.as_ref().is_some_and(|c| crate::providers::live_stt::supports(&c.provider, &c.model)),
+            "live_voice": s.stt.as_ref().is_some_and(|c| crate::providers::live_stt::supports(&c.provider, &c.model)) || self.voice_front().is_some(),
+            "voice_front": self.voice_front().map(|(k, r)| json!({ "kind": format!("{k:?}").to_lowercase(), "model": r.model.id,
+                "acting": if k == crate::providers::front::Kind::Live { crate::providers::front::delegate(self).map(|d| d.model.id) } else { Some(r.model.id.clone()) } })),
             "running": running,
             "queue": self.queue.lock().iter().cloned().collect::<Vec<_>>(),
             "interrupted": if running.is_none() { crate::agent::memory::interrupted() } else { None },
@@ -645,8 +676,31 @@ impl App {
         let mode = mode.unwrap_or(self.settings.read().mode);
         let shared = Arc::new(RunShared::default());
         *self.current.lock() = Some(Current { id: id.clone(), shared: shared.clone() });
+        let task = Task { id: id.clone(), text, mode, target, voice: None };
+        self.spawn_task(task, shared);
+        Ok(json!({ "run": id }))
+    }
+
+    /// A spoken request a realtime or live voice session is already answering: the task takes
+    /// the session over. Returns the task id.
+    pub fn start_voice_task(self: &Arc<Self>, link: providers::front::Link) -> Result<String, String> {
+        if self.settings.read().setup.is_none() {
+            return Err("finish the one-time setup first".into());
+        }
+        if self.current.lock().is_some() {
+            return Err("a task is running".into());
+        }
+        let id = format!("r{}", now_ms() % 10_000_000);
+        let shared = Arc::new(RunShared::default());
+        *self.current.lock() = Some(Current { id: id.clone(), shared: shared.clone() });
+        let mode = self.settings.read().mode;
+        let task = Task { id: id.clone(), text: format!("Spoken request ({})", link.front), mode, target: None, voice: Some(link) };
+        self.spawn_task(task, shared);
+        Ok(id)
+    }
+
+    fn spawn_task(self: &Arc<Self>, task: Task, shared: Arc<RunShared>) {
         let me = self.clone();
-        let task = Task { id: id.clone(), text, mode, target };
         tokio::spawn(async move {
             runner::run(me.clone(), task, shared).await;
             *me.current.lock() = None;
@@ -660,7 +714,6 @@ impl App {
                 }
             }
         });
-        Ok(json!({ "run": id }))
     }
 
     /// Adds a task to the queue (it starts at once when nothing is running).

@@ -23,21 +23,32 @@ pub struct Req<'a> {
     pub text: &'a str,
     pub images: &'a [String],
     pub max_tokens: u32,
-    /// Ask for the provider's low-latency tier (OpenAI Fast mode) when it has one.
-    pub fast: bool,
+    /// How this model is called: reasoning level, Fast mode, cache (from its profile and card).
+    pub tune: super::profile::Tune,
 }
 
-/// Optional request fields. A 400 that mentions one of them is retried once without them.
-#[derive(Clone, Copy)]
+/// Optional request fields. A 400 that mentions one of them is retried without it.
+#[derive(Clone)]
 struct Opts {
     extras: bool,
-    /// OpenAI reasoning effort: "none" first (fastest first token), "low" if a model refuses it.
-    effort: &'static str,
+    /// Reasoning level, as the model's profile says it takes; None: no reasoning field.
+    level: Option<String>,
     /// OpenAI Fast mode (service_tier "priority"); dropped if the model refuses it.
     fast: bool,
+    cache: bool,
 }
 
-fn openai_body(r: &Req, o: Opts) -> Value {
+/// Room for the answer: reasoning tokens count against the output limit, more at higher levels.
+fn out_tokens(max: u32, level: Option<&str>) -> u32 {
+    match level {
+        None | Some("none") | Some("off") => max,
+        Some("minimal") | Some("low") => max * 3,
+        Some("medium") => max * 6,
+        _ => max * 12,
+    }
+}
+
+fn openai_body(r: &Req, o: &Opts) -> Value {
     let mut content = vec![json!({ "type": "text", "text": r.text })];
     for img in r.images {
         content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{img}") } }));
@@ -47,75 +58,97 @@ fn openai_body(r: &Req, o: Opts) -> Value {
         "stream": true,
         "messages": [ { "role": "system", "content": r.system }, { "role": "user", "content": content } ],
     });
-    let id = r.model.id.to_lowercase();
-    let reasoning = r.spec.id == "openai" && (id.starts_with("gpt-5") || id.starts_with("gpt-6") || id.starts_with('o'));
+    let level = if o.extras { o.level.as_deref() } else { None };
+    let room = out_tokens(r.max_tokens, level);
     if r.spec.id == "openai" {
-        b["max_completion_tokens"] = json!(if reasoning { r.max_tokens * 3 } else { r.max_tokens });
+        b["max_completion_tokens"] = json!(room);
     } else {
-        b["max_tokens"] = json!(r.max_tokens);
+        b["max_tokens"] = json!(room);
     }
     if o.extras {
         if matches!(r.spec.id, "openai" | "openrouter" | "groq" | "xai" | "deepseek" | "mistral") {
             b["stream_options"] = json!({ "include_usage": true });
         }
-        if reasoning {
-            b["reasoning_effort"] = json!(o.effort);
+        match (r.spec.id, level) {
+            // OpenRouter: one switch for every model that reasons.
+            ("openrouter", Some("off")) | ("openrouter", None) => b["reasoning"] = json!({ "enabled": false }),
+            ("openrouter", Some(l)) => b["reasoning"] = json!({ "effort": l }),
+            (_, Some(l)) => b["reasoning_effort"] = json!(l),
+            _ => {}
         }
         if o.fast && r.spec.id == "openai" {
             b["service_tier"] = json!("priority");
         }
         // The fixed system prompt is the same on every call: a stable key keeps it in
         // OpenAI's prompt cache (cached input is billed at a tenth and answers sooner).
-        if r.spec.id == "openai" {
+        if r.spec.id == "openai" && o.cache {
             b["prompt_cache_key"] = json!(format!("jarvis-{}", r.model.id));
-        }
-        if r.spec.id == "openrouter" {
-            b["reasoning"] = json!({ "enabled": false });
         }
     }
     b
 }
 
-fn anthropic_body(r: &Req, o: Opts) -> Value {
+fn anthropic_body(r: &Req, o: &Opts) -> Value {
     let mut content: Vec<Value> = r
         .images
         .iter()
         .map(|img| json!({ "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": img } }))
         .collect();
     content.push(json!({ "type": "text", "text": r.text }));
+    let level = if o.extras { o.level.as_deref() } else { None };
+    let system = if o.cache {
+        json!([ { "type": "text", "text": r.system, "cache_control": { "type": "ephemeral" } } ])
+    } else {
+        json!([ { "type": "text", "text": r.system } ])
+    };
     let mut b = json!({
         "model": r.model.id,
-        "max_tokens": r.max_tokens.max(1024),
+        "max_tokens": out_tokens(r.max_tokens, level).max(1024),
         "stream": true,
-        "system": [ { "type": "text", "text": r.system, "cache_control": { "type": "ephemeral" } } ],
+        "system": system,
         "messages": [ { "role": "user", "content": content } ],
     });
-    if o.extras {
-        if r.model.thinking_off {
+    match level {
+        // Thinking off, and the least effort the model takes.
+        Some("off") => {
             b["thinking"] = json!({ "type": "disabled" });
+            if r.model.effort {
+                b["output_config"] = json!({ "effort": "low" });
+            }
         }
-        if r.model.effort {
-            b["output_config"] = json!({ "effort": "low" });
+        // A chosen effort: the model thinks as much as that level calls for.
+        Some(l) => {
+            b["output_config"] = json!({ "effort": l });
+            if r.model.thinking_adaptive {
+                b["thinking"] = json!({ "type": "adaptive" });
+            }
         }
+        None => {}
     }
     b
 }
 
-fn gemini_body(r: &Req, o: Opts) -> Value {
+fn gemini_body(r: &Req, o: &Opts) -> Value {
     let mut parts: Vec<Value> = r.images.iter().map(|img| json!({ "inlineData": { "mimeType": "image/jpeg", "data": img } })).collect();
     parts.push(json!({ "text": r.text }));
     let mut b = json!({
         "systemInstruction": { "parts": [ { "text": r.system } ] },
         "contents": [ { "role": "user", "parts": parts } ],
-        "generationConfig": { "maxOutputTokens": r.max_tokens * 2 },
+        "generationConfig": { "maxOutputTokens": out_tokens(r.max_tokens * 2, o.level.as_deref()) },
     });
-    if o.extras {
-        b["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": "low" });
+    if let (true, Some(l)) = (o.extras, o.level.as_deref()) {
+        let id = r.model.id.to_lowercase();
+        // Gemini 3 and later take a thinking level; 2.5 a token budget (0 turns it off on Flash).
+        b["generationConfig"]["thinkingConfig"] = if id.starts_with("gemini-2.5") {
+            json!({ "thinkingBudget": match l { "none" => 0, "low" => 1024, "medium" => 8192, _ => 24576 } })
+        } else {
+            json!({ "thinkingLevel": l })
+        };
     }
     b
 }
 
-fn request(http: &reqwest::Client, r: &Req, o: Opts) -> reqwest::RequestBuilder {
+fn request(http: &reqwest::Client, r: &Req, o: &Opts) -> reqwest::RequestBuilder {
     let base = base_url(r.spec);
     let rb = match r.spec.kind {
         Kind::Anthropic => http
@@ -154,7 +187,8 @@ pub fn is_account_error(msg: &str) -> bool {
 /// role is assigned, so a key that lists models but cannot pay is found before a task needs it.
 pub async fn probe(http: &reqwest::Client, spec: &'static Spec, key: Option<String>, model: &ModelInfo) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    let req = Req { spec, key, model, system: "Reply with OK.", text: "OK?", images: &[], max_tokens: 16, fast: false };
+    let tune = super::profile::Tune { level: super::profile::levels(model).first().cloned(), ..Default::default() };
+    let req = Req { spec, key, model, system: "Reply with OK.", text: "OK?", images: &[], max_tokens: 16, tune };
     let call = stream(http, req, tx);
     let drain = async { while rx.recv().await.is_some() {} };
     let (res, _) = tokio::join!(call, drain);
@@ -163,15 +197,12 @@ pub async fn probe(http: &reqwest::Client, spec: &'static Spec, key: Option<Stri
 
 /// Streams one reply into `tx`. Returns when the reply ends or `tx` is dropped by the caller.
 pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Result<()> {
-    // Start from what this model is known to accept, so a refusal costs one call, once.
+    // Start from the model's profile (what it takes, what the owner chose on its card), so a
+    // refusal costs one call, once.
     let known = super::caps::get(r.spec.id, &r.model.id);
-    let mut opts = Opts {
-        extras: known.extras != Some(false),
-        effort: if known.effort.as_deref() == Some("low") { "low" } else { "none" },
-        fast: r.fast && known.fast != Some(false),
-    };
+    let mut opts = Opts { extras: known.extras != Some(false), level: r.tune.level.clone(), fast: r.tune.fast, cache: r.tune.cache };
     let resp = loop {
-        let resp = request(http, &r, opts).send().await.map_err(|e| anyhow!("{}: {}", r.spec.name, short_err(&e)))?;
+        let resp = request(http, &r, &opts).send().await.map_err(|e| anyhow!("{}: {}", r.spec.name, short_err(&e)))?;
         if resp.status().is_success() {
             break resp;
         }
@@ -184,10 +215,16 @@ pub async fn stream(http: &reqwest::Client, r: Req<'_>, tx: Sender<Ev>) -> Resul
             super::caps::learn(r.spec.id, &r.model.id, |c| c.fast = Some(false));
             continue;
         }
-        if status == 400 && opts.extras && !account && opts.effort == "none" && body.contains("reasoning_effort") {
-            crate::util::info("model", format!("{} does not take reasoning_effort none; using low", r.model.id));
-            opts.effort = "low";
-            super::caps::learn(r.spec.id, &r.model.id, |c| c.effort = Some("low".into()));
+        let low = body.to_lowercase();
+        if status == 400 && opts.extras && !account && opts.level.is_some() && (low.contains("reasoning") || low.contains("thinking") || low.contains("effort")) {
+            // The level was refused: remember it, and try the next level the model lists.
+            let l = opts.level.take().unwrap_or_default();
+            super::caps::learn(r.spec.id, &r.model.id, |c| if !c.refused.contains(&l) { c.refused.push(l.clone()) });
+            opts.level = super::profile::next_level(r.model, &l);
+            if opts.level.is_none() {
+                super::caps::learn(r.spec.id, &r.model.id, |c| c.effort = Some("off".into()));
+            }
+            crate::util::info("model", format!("{} refused reasoning {l}; using {}", r.model.id, opts.level.as_deref().unwrap_or("no reasoning field")));
             continue;
         }
         if status == 400 && opts.extras && !account {

@@ -21,6 +21,10 @@ pub struct Caps {
     pub ws: Option<bool>,
     /// Speech-to-text: the service detects the end of speech (false: Jarvis does it).
     pub server_vad: Option<bool>,
+    /// Reasoning levels the model refused (it listed none of them as wrong before).
+    pub refused: Vec<String>,
+    /// Time to the first action or word on the last uses, in ms (newest last, at most 12).
+    pub lat: Vec<u32>,
 }
 
 fn store() -> &'static Mutex<BTreeMap<String, Caps>> {
@@ -57,6 +61,30 @@ pub fn learn(provider: &str, model: &str, f: impl FnOnce(&mut Caps)) {
     }
 }
 
+/// Records how long the model took to its first action or word on one real call.
+pub fn record_latency(provider: &str, model: &str, ms: u64) {
+    let mut s = store().lock();
+    let e = s.entry(key(provider, model)).or_default();
+    e.lat.push(ms.min(600_000) as u32);
+    let n = e.lat.len();
+    if n > 12 {
+        e.lat.drain(..n - 12);
+    }
+    if let Ok(t) = serde_json::to_string_pretty(&*s) {
+        let _ = std::fs::write(path(), t);
+    }
+}
+
+/// The median of the recorded times, with how many there are.
+pub fn latency(provider: &str, model: &str) -> Option<(u32, usize)> {
+    let mut v = get(provider, model).lat;
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    Some((v[v.len() / 2], v.len()))
+}
+
 /// Forgets a provider's models (its key changed: the new account may differ).
 pub fn forget_provider(provider: &str) {
     let mut s = store().lock();
@@ -67,32 +95,4 @@ pub fn forget_provider(provider: &str) {
             let _ = std::fs::write(path(), t);
         }
     }
-}
-
-/// One line for the Models page: how Jarvis calls this model.
-pub fn describe(provider: &str, model: &str, reasoning_family: bool) -> String {
-    let c = get(provider, model);
-    let mut parts = Vec::new();
-    if reasoning_family {
-        parts.push(match c.effort.as_deref() {
-            Some("off") => "no reasoning setting".to_string(),
-            Some(e) => format!("reasoning {e}"),
-            None => "reasoning none".to_string(),
-        });
-    }
-    if provider == "openai" {
-        parts.push(match c.fast {
-            Some(false) => "standard tier (no Fast mode)".to_string(),
-            _ => "Fast mode when on".to_string(),
-        });
-        parts.push(if c.ws == Some(false) { "HTTP".to_string() } else { "persistent WebSocket".to_string() });
-        parts.push("cached instructions".to_string());
-    }
-    if c.extras == Some(false) {
-        parts.push("plain request (optional fields refused)".to_string());
-    }
-    if let Some(v) = c.server_vad {
-        parts.push(if v { "service ends each utterance".into() } else { "Jarvis ends each utterance".into() });
-    }
-    parts.join(" · ")
 }

@@ -84,24 +84,24 @@ fn body(r: &Req) -> Value {
     for img in r.images {
         content.push(json!({ "type": "input_image", "image_url": format!("data:image/jpeg;base64,{img}") }));
     }
-    let id = r.model.id.to_lowercase();
-    let reasoning = id.starts_with("gpt-5") || id.starts_with("gpt-6") || id.starts_with('o');
+    let level = r.tune.level.as_deref();
     let mut b = json!({
         "type": "response.create",
         "model": r.model.id,
         "store": false,
         "instructions": r.system,
         "input": [ { "type": "message", "role": "user", "content": content } ],
-        "max_output_tokens": if reasoning { r.max_tokens * 3 } else { r.max_tokens },
+        "max_output_tokens": match level { None | Some("none") => r.max_tokens, Some("minimal") | Some("low") => r.max_tokens * 3, Some("medium") => r.max_tokens * 6, _ => r.max_tokens * 12 },
     });
-    let known = super::caps::get(r.spec.id, &r.model.id);
-    if reasoning && known.extras != Some(false) && known.effort.as_deref() != Some("off") {
-        b["reasoning"] = json!({ "effort": known.effort.as_deref().unwrap_or("none") });
+    if let Some(l) = level {
+        b["reasoning"] = json!({ "effort": l });
     }
-    if r.fast && known.fast != Some(false) {
+    if r.tune.fast {
         b["service_tier"] = json!("priority");
     }
-    b["prompt_cache_key"] = json!(format!("jarvis-{}", r.model.id));
+    if r.tune.cache {
+        b["prompt_cache_key"] = json!(format!("jarvis-{}", r.model.id));
+    }
     b
 }
 
@@ -167,10 +167,14 @@ pub async fn stream(pool: &Arc<Pool>, key: &str, r: &Req<'_>, tx: Sender<Ev>) ->
                 if !sent_text {
                     if low.contains("service_tier") || low.contains("priority") {
                         super::caps::learn(p, m, |c| c.fast = Some(false));
-                    } else if low.contains("reasoning") && low.contains("none") {
-                        super::caps::learn(p, m, |c| c.effort = Some("low".into()));
-                    } else if low.contains("reasoning") {
-                        super::caps::learn(p, m, |c| c.effort = Some("off".into()));
+                    } else if low.contains("reasoning") || low.contains("effort") {
+                        // The level was refused: the HTTP retry learns the next level it takes.
+                        if let Some(l) = r.tune.level.clone() {
+                            super::caps::learn(p, m, |c| if !c.refused.contains(&l) { c.refused.push(l.clone()) });
+                            if super::profile::next_level(r.model, &l).is_none() {
+                                super::caps::learn(p, m, |c| c.effort = Some("off".into()));
+                            }
+                        }
                     } else if low.contains("not supported") || low.contains("unsupported") || low.contains("does not exist") {
                         super::caps::learn(p, m, |c| c.ws = Some(false));
                     }

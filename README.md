@@ -100,15 +100,38 @@ asking the AI again.
 ## Which AI models it uses
 
 Jarvis does not come with a fixed list of models. When you add a key, it asks the provider what your
-key can use and fills five roles from that list. You can change any of them on the **Models** tab.
+key can use and fills five roles from that list. On the **Models** tab every model is a card that
+shows what it can do: see the screen, hear you, which reasoning levels it takes, Fast mode, the
+open connection, caching, its price, and how quickly it answered on your PC. Pick a card for a role
+and Jarvis changes every request to fit that model:
+
+- **Reasoning.** Newer models (GPT-5 and GPT-6, Claude with effort levels, Gemini 2.5 and later)
+  have a reasoning setting, and the card lets you choose the level. Older ones such as GPT-4.1 and
+  GPT-4o have none, so Jarvis sends none and the card says so.
+- **Fast mode and the connection.** These appear only on OpenAI models that take them.
+- **Caching.** Jarvis's fixed instructions are cached wherever the provider allows it.
+- **Learning.** If a model refuses a setting, Jarvis remembers that and stops offering it.
 
 | Role | Job | Default with an OpenAI key |
 |---|---|---|
 | Acts | looks at the screen and decides each step | `gpt-6.1-terra` |
 | Backup | takes over if the first model fails | `gpt-6.2-sol` |
 | Checks | double-checks that a task is really finished, and rates risky steps | `gpt-5.4-nano` |
-| Hears you | turns your voice into text | `gpt-4o-mini-transcribe` (the fastest accurate one measured; `gpt-transcribe`, `gpt-live-transcribe` and `gpt-realtime-whisper` can be picked too) |
+| Hears you | decides how your voice becomes action (see below) | `gpt-live-transcribe` |
 | Speaks | reads answers aloud, only if you turn on **Speak replies** (off by default: answers are text) | `gpt-4o-mini-tts` |
+
+The card you pick for **Hears you** decides how a spoken request is handled:
+
+| Kind of card | What happens when you speak | Measured: spoken "calculate 64 times 12 and tell me the answer" |
+|---|---|---|
+| Realtime (`gpt-realtime-2.1`, `-2`, `-mini`) | the model hears you and sees the screen itself, then acts; no transcription step | first action 1.0–1.8 s; answer at 4.6–6.4 s; right 3 times out of 3 |
+| Live (`gpt-live-1.2`, `-1.1`) | the model hears you, then hands the work and a screenshot to the **Acts** model, which acts | first action 2.2 s; answer at 11.3 s; right |
+| Transcription (`gpt-live-transcribe`, `gpt-transcribe`, …) | your words appear first (0.3 s), then the **Acts** model reads the screen and acts | first action 2.1 s; answer at 7.8 s; right |
+
+Each time is from the end of the recording, which was a synthetic voice in a quiet room. The
+realtime model was run three times; the live and transcription models were run once each. An
+earlier version of the realtime model once claimed it had finished after only opening Calculator.
+Since then, a small checker model looks at the screen before any spoken task counts as done.
 
 Keys from Anthropic, Google Gemini, OpenRouter, Groq, xAI, Mistral and DeepSeek work too, as do
 models running on your own PC through Ollama or LM Studio. Without a voice model, Jarvis uses the

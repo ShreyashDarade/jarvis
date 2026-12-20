@@ -34,6 +34,8 @@ pub struct Task {
     pub text: String,
     pub mode: Mode,
     pub target: Option<String>,
+    /// A spoken request heard by a realtime or live voice session, which the task takes over.
+    pub voice: Option<crate::providers::front::Link>,
 }
 
 #[derive(Default)]
@@ -42,6 +44,8 @@ pub struct RunShared {
     reason: Mutex<String>,
     steering: Mutex<Vec<String>>,
     steer_seq: AtomicU64,
+    /// What the owner said, once the voice session has the words.
+    heard: Mutex<String>,
 }
 
 impl RunShared {
@@ -55,6 +59,17 @@ impl RunShared {
     pub fn steer(&self, text: String) {
         self.steering.lock().push(text);
         self.steer_seq.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn set_heard(&self, text: &str) {
+        let mut h = self.heard.lock();
+        if !h.is_empty() {
+            h.push(' ');
+        }
+        h.push_str(text);
+    }
+    pub fn heard(&self) -> Option<String> {
+        let h = self.heard.lock().trim().to_string();
+        (!h.is_empty()).then_some(h)
     }
 }
 
@@ -1261,7 +1276,8 @@ pub async fn ask(app: &Arc<App>, m: &Resolved, system: &str, text: &str, images:
     let http = app.http.clone();
     let (spec, key, model) = (m.spec, m.key.clone(), m.model.clone());
     let (s, t, i) = (system.to_string(), text.to_string(), images.to_vec());
-    let call = tokio::spawn(async move { chat::stream(&http, chat::Req { spec, key, model: &model, system: &s, text: &t, images: &i, max_tokens, fast: false }, tx).await });
+    let tune = crate::providers::profile::tune(&model, &app.settings.read());
+    let call = tokio::spawn(async move { chat::stream(&http, chat::Req { spec, key, model: &model, system: &s, text: &t, images: &i, max_tokens, tune }, tx).await });
     let mut out = String::new();
     let mut usage = None;
     let read = async {
@@ -1321,8 +1337,9 @@ fn window_list(skip: isize) -> String {
         .join("; ")
 }
 
-pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
+pub async fn run(app: Arc<App>, mut task: Task, shared: Arc<RunShared>) {
     let started = Instant::now();
+    let voice = task.voice.take();
     let usd0 = app.cost.lock().session_usd;
     memory::checkpoint(&json!({ "id": task.id, "text": task.text, "mode": task.mode, "target": task.target, "started": crate::util::now_ms(), "steps": [] }));
     let settings = app.settings.read().clone();
@@ -1364,7 +1381,7 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
     crate::win::tray::set_tooltip(&format!("Jarvis · working: {}", clip(&task.text, 80)));
     hooks::BUSY.store(!matches!(mode, Mode::DryRun | Mode::Guide), Ordering::SeqCst);
     app.overlay.send(Ov::Status(Some(if mode == Mode::Guide { "Jarvis is guiding  ·  Esc twice to stop".into() } else { "Jarvis is working  ·  move the mouse to take over  ·  Esc twice stops".into() })));
-    let actor = app.resolve(&settings.actor);
+    let actor = match &voice { Some(l) => Some(l.actor.clone()), None => app.resolve(&settings.actor) };
     app.bus.emit("run_start", json!({
         "run": task.id, "task": task.text, "mode": mode,
         "model": actor.as_ref().map(|a| json!({ "provider": a.spec.name, "model": a.model.id })),
@@ -1415,12 +1432,12 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
         all_displays: settings.all_displays,
     };
 
-    let (status, summary, turns) = run_inner(&app, &task, &shared, &mut ex, &settings, actor, scope_of, started).await;
+    let (status, summary, turns) = run_inner(&app, &task, &shared, &mut ex, &settings, actor, scope_of, started, voice).await;
     memory::clear_checkpoint();
     memory::record(&memory::Entry {
         id: task.id.clone(),
         ts: crate::util::now_ms(),
-        text: task.text.clone(),
+        text: shared.heard().unwrap_or_else(|| task.text.clone()),
         status: status.to_string(),
         summary: summary.clone(),
         turns,
@@ -1456,11 +1473,27 @@ pub async fn run(app: Arc<App>, task: Task, shared: Arc<RunShared>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, actor: Option<Resolved>, scope_of: impl Fn(isize) -> Rect, started: Instant) -> (&'static str, String, u32) {
+async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, actor: Option<Resolved>, scope_of: impl Fn(isize) -> Rect, started: Instant, voice: Option<crate::providers::front::Link>) -> (&'static str, String, u32) {
     // Acting needs the input watch: without it Jarvis could not notice the owner taking over.
     if !matches!(task.mode, Mode::Guide | Mode::DryRun) && !hooks::HOOKS_OK.load(Ordering::SeqCst) {
         crate::util::error("task", format!("{} refused: keyboard and mouse hooks are not running", task.id));
         return ("error", "Jarvis will not act: its input watch is off, so it could not see you take over. Restart Jarvis; Guide and Plan modes still work.".into(), 0);
+    }
+    // A spoken request heard by a realtime or live session: that session already has the words
+    // and the screen, and is answering; this task carries out what it asks.
+    if let Some(link) = voice {
+        let live = Arc::new(Live { latest: Mutex::new(None), scope: Mutex::new(scope_of(ex.target)), seq: AtomicU64::new(0), alive: AtomicBool::new(true) });
+        let l2 = live.clone();
+        let _cap = std::thread::Builder::new().name("jarvis-capture".into()).spawn(move || capture_loop(l2)).ok();
+        struct StopCap(Arc<Live>);
+        impl Drop for StopCap {
+            fn drop(&mut self) {
+                self.0.alive.store(false, Ordering::Relaxed);
+            }
+        }
+        let _guard = StopCap(live.clone());
+        let m = link.actor.clone();
+        return live_session(app, task, shared, ex, settings, &scope_of, started, &live, m, Some(link)).await;
     }
     // A saved routine runs its steps without a model; if one no longer works, the model takes over.
     let mut routine_note: Option<String> = None;
@@ -1558,7 +1591,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     if settings.live_session && task.mode == Mode::Auto {
         match app.realtime_model() {
             Some(m) => {
-                let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, m).await;
+                let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, m, None).await;
                 drop(cap);
                 return r;
             }
@@ -1794,13 +1827,14 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
         let http = app.http.clone();
         let (spec, key, m2) = (model.spec, model.key.clone(), model.model.clone());
         let (sys_text, user_text, imgs) = (system.clone(), user.clone(), images.clone());
-        let fast = settings.fast_mode;
+        // Every setting follows the model: its reasoning level, Fast mode, connection and cache.
+        let tune = crate::providers::profile::tune(&m2, &app.settings.read());
         app.net_at.store(now_ms(), Ordering::Relaxed);
         let t_call = Instant::now();
-        let pool = (spec.id == "openai" && settings.ws_mode && crate::providers::caps::get(spec.id, &m2.id).ws != Some(false)).then(|| app.ws_pool.clone());
+        let pool = (spec.id == "openai" && tune.ws).then(|| app.ws_pool.clone());
         let task_id = task.id.clone();
         let stream = tokio::spawn(async move {
-            let req = chat::Req { spec, key: key.clone(), model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700, fast };
+            let req = chat::Req { spec, key: key.clone(), model: &m2, system: &sys_text, text: &user_text, images: &imgs, max_tokens: 700, tune };
             // OpenAI: the persistent WebSocket first; if it fails before any text arrives, the
             // same request goes over HTTP.
             if let (Some(pool), Some(k)) = (pool, key.as_deref()) {
@@ -1983,6 +2017,9 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             if cut { ", cut short" } else { "" }, if stop_reason.is_empty() { String::new() } else { format!(", stop {stop_reason}") },
             usage.0, usage.1, usage.2
         ));
+        if let Some(f) = first_token {
+            crate::providers::caps::record_latency(model.spec.id, &model.model.id, f as u64);
+        }
         app.bus.emit("turn_end", json!({ "run": task.id, "turn": turn, "first_token_ms": first_token, "total_ms": t_call.elapsed().as_millis() as u64, "lines": i }));
         last_reply_ms = Some(t_call.elapsed().as_millis());
         if let Err(e) = res {
@@ -2138,6 +2175,67 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
 
 pub type LiveWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// A screenshot of the working screen for a voice session, taken as the owner starts speaking
+/// (the same screen a task would start on). Returns the JPEG, how it maps, and the window title.
+pub fn pre_frame(app: &Arc<App>) -> Option<(String, crate::providers::front::PreFrame, String)> {
+    let ui = hooks::UI_HWND.load(Ordering::Relaxed);
+    let mut target = app.last_external.load(Ordering::Relaxed);
+    if target == 0 || sys::info(sys::hwnd(target)).is_none() {
+        target = sys::windows().into_iter().find(|w| w.hwnd != ui).map(|w| w.hwnd).unwrap_or(0);
+    }
+    let src = if target != 0 { sys::monitor_rect(target) } else { sys::primary_rect() };
+    let raw = capture::grab(src).ok()?;
+    let (jpeg, iw, ih) = capture::encode(&raw, None, 1024, 70).ok()?;
+    let title = sys::info(sys::hwnd(target)).map(|w| format!("{} \"{}\"", w.process, clip(&w.title, 80))).unwrap_or_else(|| "none".into());
+    Some((jpeg, crate::providers::front::PreFrame { src, iw, ih }, title))
+}
+
+/// One live connection: Jarvis's own realtime connection, or a voice session handed to the task.
+enum Conn {
+    Own(futures_util::stream::SplitSink<LiveWs, tokio_tungstenite::tungstenite::Message>, futures_util::stream::SplitStream<LiveWs>),
+    Link(crate::providers::front::Link),
+}
+
+impl Conn {
+    async fn send(&mut self, v: Value) -> bool {
+        use futures_util::SinkExt;
+        match self {
+            Conn::Own(up, _) => up.send(tokio_tungstenite::tungstenite::Message::Text(v.to_string().into())).await.is_ok(),
+            Conn::Link(l) => l.out.send(v.to_string()).await.is_ok(),
+        }
+    }
+    /// The next event; None when the connection closed.
+    async fn recv(&mut self) -> Option<Value> {
+        use futures_util::StreamExt;
+        match self {
+            Conn::Own(_, down) => loop {
+                match down.next().await {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                        if let Ok(v) = serde_json::from_str(&t) {
+                            return Some(v);
+                        }
+                    }
+                    Some(Ok(_)) => continue,
+                    _ => return None,
+                }
+            },
+            Conn::Link(l) => l.events.recv().await,
+        }
+    }
+    fn item_event(&self) -> &'static str {
+        match self {
+            Conn::Own(..) => "conversation.item.create",
+            Conn::Link(l) => l.item_event(),
+        }
+    }
+    async fn close(&mut self) {
+        use futures_util::SinkExt;
+        if let Conn::Own(up, _) = self {
+            let _ = up.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        }
+    }
+}
+
 /// Opens a realtime connection (no conversation yet).
 pub async fn open_live(key: &str, model: &str) -> Result<LiveWs> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -2147,38 +2245,53 @@ pub async fn open_live(key: &str, model: &str) -> Result<LiveWs> {
     Ok(ws)
 }
 
-const LIVE_RULES: &str = "\n\nLIVE SESSION: you watch the screen continuously. New screenshots arrive as messages whenever the screen changes, even while you answer; the newest one is the truth and element numbers (#N) refer to the newest list. Act only by calling the act tool with command lines (same commands as above, one per line). After each act call you get the results, then keep going. Put done \"summary\" in your last act call. Speak to the owner with say inside act.";
+pub const LIVE_RULES: &str = "\n\nLIVE SESSION: you watch the screen continuously. New screenshots arrive as messages whenever the screen changes, even while you answer; the newest one is the truth and element numbers (#N) refer to the newest list. Act only by calling the act tool with command lines (same commands as above, one per line). After each act call you get the results, then keep going. Put done \"summary\" in your last act call. Speak to the owner with say inside act. Never report a result in the same act call that produces it (a calculation, a search, a page loading): end that call, read the result from the next screenshot, then say it.";
 
 /// The live session: a realtime connection stays open for the whole task. Screenshots go in as
 /// the screen changes (at most about two a second, and only when something moved), actions come
 /// back as `act` tool calls and run through the same gate as every other command, their results
 /// go back as the tool's output, and the model keeps watching.
 #[allow(clippy::too_many_arguments)]
-async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, scope_of: &impl Fn(isize) -> Rect, started: Instant, live: &Arc<Live>, m: Resolved) -> (&'static str, String, u32) {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, scope_of: &impl Fn(isize) -> Rect, started: Instant, live: &Arc<Live>, m: Resolved, voice: Option<crate::providers::front::Link>) -> (&'static str, String, u32) {
     let t0 = Instant::now();
     let key = m.key.clone().unwrap_or_default();
-    // A connection opened ahead of time (when the owner clicked the box or spoke) saves 1-2 s.
-    let spare = app.live_spare.lock().take().filter(|(_, at, id)| id == &m.model.id && at.elapsed() < Duration::from_secs(25 * 60));
-    let (ws, how) = match spare {
-        Some((ws, ..)) => (ws, "ready"),
-        None => match open_live(&key, &m.model.id).await {
-            Ok(ws) => (ws, "opened"),
-            Err(e) => return ("error", format!("live session could not connect: {e}"), 0),
-        },
+    let is_voice = voice.is_some();
+    let spoke_end = voice.as_ref().and_then(|l| l.spoke_end);
+    let front_id = voice.as_ref().map(|l| l.front.clone()).unwrap_or_else(|| m.model.id.clone());
+    let pre = voice.as_ref().and_then(|l| l.pre.clone());
+    let mut conn = match voice {
+        Some(link) => {
+            crate::util::info("live", format!("{} took over the {:?} voice session ({}, acting {})", task.id, link.kind, link.front, m.model.id));
+            Conn::Link(link)
+        }
+        None => {
+            // A connection opened ahead of time (when the owner clicked the box or spoke) saves 1-2 s.
+            let spare = app.live_spare.lock().take().filter(|(_, at, id)| id == &m.model.id && at.elapsed() < Duration::from_secs(25 * 60));
+            let (ws, how) = match spare {
+                Some((ws, ..)) => (ws, "ready"),
+                None => match open_live(&key, &m.model.id).await {
+                    Ok(ws) => (ws, "opened"),
+                    Err(e) => return ("error", format!("live session could not connect: {e}"), 0),
+                },
+            };
+            use futures_util::StreamExt;
+            let (up, down) = ws.split();
+            crate::util::info("live", format!("{} live session {how} with {} in {} ms", task.id, m.model.id, t0.elapsed().as_millis()));
+            let mut c = Conn::Own(up, down);
+            let system = format!("{}{LIVE_RULES}", prompt::system(false, task.mode, settings.policy));
+            let mut sess = json!({ "type": "realtime", "output_modalities": ["text"], "instructions": system, "tools": [crate::providers::front::act_tool()], "tool_choice": "auto" });
+            if let Some(l) = crate::providers::profile::tune(&m.model, settings).level {
+                sess["reasoning"] = json!({ "effort": l });
+            }
+            if !c.send(json!({ "type": "session.update", "session": sess })).await {
+                return ("error", "live session closed at once".into(), 0);
+            }
+            c
+        }
     };
-    let (mut up, mut down) = ws.split();
-    crate::util::info("live", format!("{} live session {how} with {} in {} ms", task.id, m.model.id, t0.elapsed().as_millis()));
-    let tool = json!({ "type": "function", "name": "act", "description": "Run Jarvis command lines on this PC, one per line, in order.",
-        "parameters": { "type": "object", "properties": { "lines": { "type": "string", "description": "Command lines, one per line" } }, "required": ["lines"] } });
-    let system = format!("{}{LIVE_RULES}", prompt::system(false, task.mode, settings.policy));
-    let session = json!({ "type": "session.update", "session": { "type": "realtime", "output_modalities": ["text"], "instructions": system, "tools": [tool], "tool_choice": "auto" } });
-    if up.send(Message::Text(session.to_string().into())).await.is_err() {
-        return ("error", "live session closed at once".into(), 0);
-    }
+    let item_ev = conn.item_event();
     // One screen frame as a conversation item: the picture and the controls it shows.
-    async fn frame_item(app: &Arc<App>, ex: &mut Exec, live: &Arc<Live>, scope: Rect, extra: &str) -> Option<(Value, u64, Vec<u8>)> {
+    async fn frame_item(app: &Arc<App>, ex: &mut Exec, live: &Arc<Live>, scope: Rect, extra: &str, item_ev: &str) -> Option<(Value, u64, Vec<u8>)> {
         let f = live.frame()?;
         let f2 = f.clone();
         let (img, iw, ih) = tokio::task::spawn_blocking(move || capture::encode(&f2.raw, None, 1024, 70)).await.ok()?.ok()?;
@@ -2189,7 +2302,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
         let text = format!("{extra}Screen frame #{} ({iw}x{ih} px). Elements (#N role \"name\" @x,y wxh):\n{}", f.seq, if els.is_empty() { "none readable; use coordinates\n".into() } else { els });
         app.bus.emit("frame", json!({ "run": ex.run, "turn": 0, "seq": f.seq, "jpeg": img, "w": iw, "h": ih, "grid": false, "age_ms": f.at.elapsed().as_millis() as u64,
             "elements": ex.els.iter().map(|e| { let (x, y) = ex.map.to_model(e.rect.center().0, e.rect.center().1); json!({ "n": e.n, "role": e.role, "name": e.name, "x": x, "y": y }) }).collect::<Vec<_>>() }));
-        Some((json!({ "type": "conversation.item.create", "item": { "type": "message", "role": "user", "content": [
+        Some((json!({ "type": item_ev, "item": { "type": "message", "role": "user", "content": [
             { "type": "input_image", "image_url": format!("data:image/jpeg;base64,{img}") }, { "type": "input_text", "text": text } ] } }), f.seq, f.thumb.clone()))
     }
     let scope = scope_of(ex.target);
@@ -2202,12 +2315,26 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     let first = format!("Task: {}\n{}{}", task.text,
         if settings.custom_instructions.trim().is_empty() { String::new() } else { format!("Owner's standing instructions: {}\n", settings.custom_instructions.trim()) },
         if notes.is_empty() { String::new() } else { format!("Notes: {notes}\n") });
-    let Some((item, mut sent_seq, mut sent_thumb)) = frame_item(app, ex, live, scope, &first).await else { return ("error", "Could not capture the screen.".into(), 0) };
-    let _ = up.send(Message::Text(item.to_string().into())).await;
-    let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await;
+    let (mut sent_seq, mut sent_thumb);
+    if is_voice {
+        // The session already has the owner's words and the screen they saw; it is answering.
+        if let Some(p) = &pre {
+            ex.map = Map { src: p.src, iw: p.iw, ih: p.ih, grid: false };
+        }
+        sent_seq = live.frame().map(|f| f.seq).unwrap_or(0);
+        sent_thumb = live.frame().map(|f| f.thumb.clone()).unwrap_or_default();
+    } else {
+        let Some((item, seq, th)) = frame_item(app, ex, live, scope, &first, item_ev).await else { return ("error", "Could not capture the screen.".into(), 0) };
+        sent_seq = seq;
+        sent_thumb = th;
+        conn.send(item).await;
+        conn.send(json!({ "type": "response.create" })).await;
+    }
     let mut sent_at = Instant::now();
     let mut responding = true;
-    let mut t_resp = Instant::now();
+    let mut t_resp = spoke_end.unwrap_or_else(Instant::now);
+    let mut ever_acted = false;
+    let mut verify_left = 2u32;
     let mut first_out: Option<u128> = None;
     let mut turns = 0u32;
     let mut said = String::new();
@@ -2217,12 +2344,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     let result = loop {
         tokio::select! {
-            msg = down.next() => {
-                let Some(Ok(Message::Text(t))) = msg else {
-                    if matches!(msg, Some(Ok(_))) { continue; }
-                    break ("error", "The live session closed.".to_string());
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+            msg = conn.recv() => {
+                let Some(v) = msg else { break ("error", "The live session closed.".to_string()) };
                 match v["type"].as_str().unwrap_or("") {
                     "response.output_text.delta" => {
                         first_out.get_or_insert(t_resp.elapsed().as_millis());
@@ -2230,6 +2353,14 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                     }
                     "response.function_call_arguments.delta" => { first_out.get_or_insert(t_resp.elapsed().as_millis()); }
                     "response.function_call_arguments.done" => {
+                        if !ever_acted {
+                            // Voice: end of speech to the first action, the number that matters.
+                            let ms = t_resp.elapsed().as_millis() as u64;
+                            crate::providers::caps::record_latency(m.spec.id, &front_id, ms);
+                            crate::util::info("live", format!("{} first action {ms} ms after {}", task.id, if is_voice { "the owner stopped speaking" } else { "the request" }));
+                        }
+                        ever_acted = true;
+                        if let Some(h) = shared.heard() { ex.task_text = h; }
                         acted_in_resp = true;
                         let call_id = v["call_id"].as_str().unwrap_or("").to_string();
                         let args: Value = serde_json::from_str(v["arguments"].as_str().unwrap_or("{}")).unwrap_or_default();
@@ -2253,8 +2384,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                             if o.status == Status::Interrupted { break; }
                         }
                         out.extend(ex.results.drain(..).map(|r| clip(&r, 4000)));
-                        let output = json!({ "type": "conversation.item.create", "item": { "type": "function_call_output", "call_id": call_id, "output": out.join("\n") } });
-                        let _ = up.send(Message::Text(output.to_string().into())).await;
+                        let output = json!({ "type": item_ev, "item": { "type": "function_call_output", "call_id": call_id, "output": out.join("\n") } });
+                        conn.send(output).await;
                         if ex.done.is_some() { continue; }
                         // Wait for the screen to answer the actions, then send what it shows now.
                         if acted {
@@ -2264,8 +2395,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                                 if live.frame().is_some_and(|f| f.seq != sent_seq && f.at.elapsed() > Duration::from_millis(150)) { break; }
                             }
                         }
-                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "After your actions: ").await {
-                            let _ = up.send(Message::Text(item.to_string().into())).await;
+                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "After your actions: ", item_ev).await {
+                            conn.send(item).await;
                             sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                         }
                     }
@@ -2273,15 +2404,46 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         turns += 1;
                         responding = false;
                         let u = &v["response"]["usage"];
-                        let (inp, cached, outp) = (u["input_tokens"].as_u64().unwrap_or(0), u.pointer("/input_token_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0), u["output_tokens"].as_u64().unwrap_or(0));
-                        if inp + outp > 0 { app.add_usage(&m.model, inp.saturating_sub(cached), cached, outp, false); }
+                        let (inp, outp) = (u["input_tokens"].as_u64().unwrap_or(0), u["output_tokens"].as_u64().unwrap_or(0));
+                        let cached = u.pointer("/input_token_details/cached_tokens").or_else(|| u.pointer("/input_tokens_details/cached_tokens")).and_then(Value::as_u64).unwrap_or(0);
+                        // Realtime: the owner's voice is billed as audio tokens, at the audio rate.
+                        let audio = u.pointer("/input_token_details/audio_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        if audio > 0 {
+                            let (ain, _) = crate::providers::realtime_audio_price(&front_id);
+                            let usd = audio as f64 * ain / 1e6;
+                            let mut c = app.cost.lock();
+                            c.session_usd += usd;
+                        }
+                        if inp + outp > 0 { app.add_usage(&m.model, inp.saturating_sub(cached).saturating_sub(audio), cached, outp, false); }
                         app.bus.emit("turn_end", json!({ "run": task.id, "turn": turns, "first_token_ms": first_out, "total_ms": t_resp.elapsed().as_millis() as u64 }));
                         crate::util::info("live", format!("{} response {turns}: first output {} ms, total {} ms", task.id, first_out.map(|f| f.to_string()).unwrap_or("-".into()), t_resp.elapsed().as_millis()));
                         if let Some(s) = ex.done.take() {
+                            // The checker looks at the screen before "done" stands, as in the step loop.
+                            let checker = if settings.verify_done && verify_left > 0 && ever_acted { app.resolve(&settings.router) } else { None };
+                            if let Some(ck) = checker {
+                                let asked = shared.heard().unwrap_or_else(|| task.text.clone());
+                                if let Some(why) = verify_done(app, &ck, &asked, &ex.steps, &s, live).await {
+                                    verify_left -= 1;
+                                    crate::util::warn("live", format!("{} done refused by the checker: {}", task.id, clip(&why, 120)));
+                                    app.bus.emit("notice", json!({ "text": format!("Not done yet: {}", clip(&why, 100)) }));
+                                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), &format!("Not done yet: {why}. The owner asked: {asked}. Finish it, then read the result from the screen. "), item_ev).await {
+                                        conn.send(item).await;
+                                        sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
+                                    }
+                                    said.clear(); acted_in_resp = false; first_out = None; t_resp = Instant::now(); responding = true;
+                                    conn.send(json!({ "type": "response.create" })).await;
+                                    continue;
+                                }
+                            }
                             break ("done", if s.trim().is_empty() { "Done.".into() } else { s });
                         }
                         if !said.trim().is_empty() {
                             app.bus.emit("say", json!({ "run": task.id, "text": said.trim() }));
+                        }
+                        // Voice: a question answered in words, or nothing that asked for work.
+                        if is_voice && !ever_acted {
+                            let s = said.trim();
+                            break ("done", if s.is_empty() { "Heard nothing to do.".into() } else { clip(s, 300) });
                         }
                         if acted_in_resp { idle_replies = 0 } else { idle_replies += 1 }
                         if idle_replies >= 2 {
@@ -2292,7 +2454,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         first_out = None;
                         t_resp = Instant::now();
                         responding = true;
-                        let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await;
+                        conn.send(json!({ "type": "response.create" })).await;
                     }
                     "error" => {
                         let msg = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
@@ -2310,28 +2472,28 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 if settings.cost_cap_usd > 0.0 && app.cost.lock().session_usd >= settings.cost_cap_usd { break ("stopped", "Stopped: spending cap reached.".into()); }
                 // The owner took over: cancel the answer in progress, wait until they are done.
                 if ex.interrupted() {
-                    let _ = up.send(Message::Text(json!({ "type": "response.cancel" }).to_string().into())).await;
+                    conn.send(json!({ "type": "response.cancel" })).await;
                     ex.held.lock().release_all();
                     app.bus.emit("paused", json!({ "run": task.id, "reason": "you took over" }));
                     let w = Instant::now();
                     while hooks::not_quiet().is_some() && !ex.stopped() && w.elapsed() < Duration::from_secs(120) { tokio::time::sleep(Duration::from_millis(100)).await; }
                     ex.int_seen = hooks::INTERRUPTS.load(Ordering::SeqCst);
                     app.bus.emit("resumed", json!({ "run": task.id }));
-                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The owner used the mouse or keyboard; your last answer was cancelled. Look again: ").await {
-                        let _ = up.send(Message::Text(item.to_string().into())).await;
+                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The owner used the mouse or keyboard; your last answer was cancelled. Look again: ", item_ev).await {
+                        conn.send(item).await;
                         sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                     }
-                    if !responding { let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await; responding = true; t_resp = Instant::now(); }
+                    if !responding { conn.send(json!({ "type": "response.create" })).await; responding = true; t_resp = Instant::now(); }
                     continue;
                 }
                 // The owner added words: they go in at once and the model answers again.
                 if shared.steer_seq.load(Ordering::SeqCst) != steer_seen {
                     steer_seen = shared.steer_seq.load(Ordering::SeqCst);
                     let words = shared.steering.lock().last().cloned().unwrap_or_default();
-                    let item = json!({ "type": "conversation.item.create", "item": { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": format!("The owner added: {words}") } ] } });
-                    let _ = up.send(Message::Text(item.to_string().into())).await;
-                    let _ = up.send(Message::Text(json!({ "type": "response.cancel" }).to_string().into())).await;
-                    let _ = up.send(Message::Text(json!({ "type": "response.create" }).to_string().into())).await;
+                    let item = json!({ "type": item_ev, "item": { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": format!("The owner added: {words}") } ] } });
+                    conn.send(item).await;
+                    conn.send(json!({ "type": "response.cancel" })).await;
+                    conn.send(json!({ "type": "response.create" })).await;
                     responding = true; t_resp = Instant::now();
                     continue;
                 }
@@ -2339,8 +2501,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 // loading, a dialog appearing), at most about twice a second.
                 if let Some(f) = live.frame() {
                     if f.seq != sent_seq && sent_at.elapsed() > Duration::from_millis(500) && capture::changed_frac(&f.thumb, &sent_thumb) > 0.02 {
-                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The screen changed: ").await {
-                            let _ = up.send(Message::Text(item.to_string().into())).await;
+                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The screen changed: ", item_ev).await {
+                            conn.send(item).await;
                             crate::util::debug("live", format!("{} frame #{seq} streamed in", task.id));
                             sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                         }
@@ -2349,9 +2511,11 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
             }
         }
     };
-    let _ = up.send(Message::Close(None)).await;
+    conn.close().await;
     // The next task gets a fresh connection, opened now while the owner reads the result.
-    app.prepare_live();
+    if !is_voice {
+        app.prepare_live();
+    }
     crate::util::info("live", format!("{} live session closed after {turns} response(s) in {:.1} s", task.id, t0.elapsed().as_secs_f64()));
     (result.0, result.1, turns)
 }

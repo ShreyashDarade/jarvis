@@ -7,6 +7,8 @@ pub mod voice;
 pub mod live_stt;
 pub mod ws;
 pub mod caps;
+pub mod profile;
+pub mod front;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,12 @@ pub struct ModelInfo {
     pub deprecated: bool,
     /// Takes a persistent realtime session (screen frames and audio in, actions out).
     pub realtime: bool,
+    /// GPT-Live: hears the owner and hands the work to a Responses model it calls with tools.
+    pub live: bool,
+    /// The reasoning ("thinking") levels the model takes, fastest first; empty: no such setting.
+    pub levels: Vec<String>,
+    /// Anthropic: takes adaptive thinking.
+    pub thinking_adaptive: bool,
 }
 
 impl ModelInfo {
@@ -113,6 +121,9 @@ impl ModelInfo {
             coords_1000: false,
             deprecated: false,
             realtime: false,
+            live: false,
+            levels: family_levels(provider, id),
+            thinking_adaptive: false,
         }
     }
     pub fn actor_ok(&self) -> bool {
@@ -129,7 +140,7 @@ const PRICES: &[(&str, f64, f64)] = &[
     ("gpt-6.3-astra", 8.0, 40.0), ("gpt-6.2-astra", 8.0, 40.0), ("gpt-6-astra", 10.0, 50.0),
     ("gpt-6.2-sol", 2.0, 10.0), ("gpt-6.1-sol", 2.0, 10.0), ("gpt-6-sol", 2.0, 10.0),
     // Realtime (live session), text rates from OpenAI's pricing page; screen images bill at $5/1M in.
-    ("gpt-realtime", 4.0, 16.0), ("gpt-realtime-2", 4.0, 24.0), ("gpt-realtime-2.1", 4.0, 24.0),
+    ("gpt-realtime", 4.0, 16.0), ("gpt-realtime-2", 4.0, 24.0), ("gpt-realtime-2.1", 4.0, 24.0), ("gpt-realtime-mini", 0.6, 2.4),
     ("gpt-5.4-nano", 0.2, 1.25),
     ("gpt-6.1-terra", 1.0, 5.0), ("gpt-6-luna", 0.10, 0.50), ("gpt-5.6-sol", 5.0, 30.0),
     ("gpt-5.6-terra", 2.0, 12.0), ("gpt-5.5", 5.0, 30.0), ("gpt-5.4-mini", 0.75, 4.50), ("gpt-4.1-mini", 0.40, 1.60), ("gpt-4.1-nano", 0.10, 0.40),
@@ -142,7 +153,19 @@ const PRICES: &[(&str, f64, f64)] = &[
 /// Longest known prefix wins, so dated snapshots inherit their family's price.
 pub fn price_for(id: &str) -> Option<(f64, f64)> {
     let id = id.rsplit('/').next().unwrap_or(id);
-    PRICES.iter().filter(|(p, _, _)| id.starts_with(p)).max_by_key(|(p, _, _)| p.len()).map(|(_, i, o)| (*i, *o))
+    // A smaller variant ("-mini", "-nano") never takes the full model's price.
+    let small = |s: &str| s.contains("mini") || s.contains("nano");
+    PRICES.iter().filter(|(p, _, _)| id.starts_with(p) && small(p) == small(id)).max_by_key(|(p, _, _)| p.len()).map(|(_, i, o)| (*i, *o))
+}
+
+/// USD per minute of active audio for GPT-Live sessions, from OpenAI's pricing page.
+pub fn live_price_per_min(id: &str) -> Option<f64> {
+    id.starts_with("gpt-live").then_some(0.05)
+}
+
+/// Realtime audio tokens, USD per 1M (input, output), from OpenAI's pricing page.
+pub fn realtime_audio_price(id: &str) -> (f64, f64) {
+    if id.contains("mini") { (10.0, 20.0) } else { (32.0, 64.0) }
 }
 
 /// USD per minute of audio for speech-to-text models, where published.
@@ -228,6 +251,41 @@ fn vision_by_family(id: &str) -> Vision {
     }
 }
 
+/// The reasoning levels a model family takes, fastest first, from the providers' published API
+/// references. Older families (GPT-4.x, GPT-3.5, Gemini 2.0 and earlier) take none, so the setting
+/// is off for them. Anthropic and OpenRouter models are filled from what their API lists.
+pub fn family_levels(provider: &str, id: &str) -> Vec<String> {
+    let id = id.rsplit('/').next().unwrap_or(id).to_lowercase();
+    let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match provider {
+        "openai" => {
+            if id.starts_with("gpt-realtime") || id.starts_with("gpt-live") || id.contains("transcribe") || id.contains("tts") || id.contains("whisper") {
+                Vec::new()
+            } else if id == "gpt-5" || id.starts_with("gpt-5-") {
+                // The first GPT-5 release: "minimal" is its fastest level.
+                v(&["minimal", "low", "medium", "high"])
+            } else if id.starts_with("gpt-5") || id.starts_with("gpt-6") {
+                v(&["none", "low", "medium", "high", "xhigh"])
+            } else if id.starts_with('o') && id.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+                v(&["low", "medium", "high"])
+            } else {
+                Vec::new()
+            }
+        }
+        "gemini" => {
+            if id.starts_with("gemini-3") || id.starts_with("gemini-4") {
+                if id.contains("flash") { v(&["minimal", "low", "medium", "high"]) } else { v(&["low", "high"]) }
+            } else if id.starts_with("gemini-2.5") {
+                if id.contains("pro") { v(&["low", "medium", "high"]) } else { v(&["none", "low", "medium", "high"]) }
+            } else {
+                Vec::new()
+            }
+        }
+        "xai" if id.starts_with("grok-3-mini") => v(&["low", "high"]),
+        _ => Vec::new(),
+    }
+}
+
 /// Asks one provider for its models. `key` is None for local servers.
 pub async fn discover(http: &reqwest::Client, s: &Spec, key: Option<&str>) -> Result<Vec<ModelInfo>> {
     let base = base_url(s);
@@ -248,6 +306,18 @@ pub async fn discover(http: &reqwest::Client, s: &Spec, key: Option<&str>) -> Re
                 mi.context = m["max_input_tokens"].as_u64();
                 mi.effort = m.pointer("/capabilities/effort/low/supported").and_then(Value::as_bool).unwrap_or(false);
                 mi.thinking_off = m.pointer("/capabilities/thinking/types/disabled/supported").and_then(Value::as_bool).unwrap_or(false);
+                mi.thinking_adaptive = m.pointer("/capabilities/thinking/types/adaptive/supported").and_then(Value::as_bool).unwrap_or(false);
+                // Levels as the API lists them: "off" (thinking disabled), then each effort level.
+                let mut lv = Vec::new();
+                if mi.thinking_off {
+                    lv.push("off".to_string());
+                }
+                for l in ["low", "medium", "high", "xhigh", "max"] {
+                    if m.pointer(&format!("/capabilities/effort/{l}/supported")).and_then(Value::as_bool).unwrap_or(false) {
+                        lv.push(l.to_string());
+                    }
+                }
+                mi.levels = if lv.iter().any(|l| l != "off") { lv } else { Vec::new() };
                 mi.deprecated = m["lifecycle"].as_str().is_some_and(|l| l != "active");
                 out.push(mi);
             }
@@ -319,10 +389,16 @@ pub async fn discover(http: &reqwest::Client, s: &Spec, key: Option<&str>) -> Re
                             mi.stt = !lid.contains("diarize");
                             mi.stt_stream = lid.contains("transcribe") || lid.contains("realtime-whisper");
                             mi.vision = Vision::No;
-                        } else if lid.starts_with("gpt-realtime") && !lid.contains("mini") && !lid.contains("translate") && !lid.contains("whisper") {
-                            // Live session model: not a chat model, kept for the live session mode.
+                        } else if lid.starts_with("gpt-realtime") && !lid.contains("translate") && !lid.contains("whisper") {
+                            // Realtime: hears the owner and sees the screen in one session, acts itself.
                             mi.chat = false;
                             mi.realtime = true;
+                            mi.vision = Vision::Yes;
+                        } else if lid.starts_with("gpt-live") && !lid.contains("translate") {
+                            // GPT-Live: hears the owner; hands the work, with screenshots, to a
+                            // Responses model that calls Jarvis's tools.
+                            mi.chat = false;
+                            mi.live = true;
                             mi.vision = Vision::Yes;
                         } else if lid.contains("tts") {
                             mi.chat = false;
@@ -346,6 +422,10 @@ pub async fn discover(http: &reqwest::Client, s: &Spec, key: Option<&str>) -> Re
                             mi.price = Some((i * 1e6, o * 1e6));
                         }
                         mi.label = m["name"].as_str().unwrap_or(id).to_string();
+                        let params: Vec<&str> = m["supported_parameters"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                        if params.contains(&"reasoning") {
+                            mi.levels = ["off", "low", "medium", "high"].iter().map(|s| s.to_string()).collect();
+                        }
                         if id.starts_with("google/") {
                             mi.coords_1000 = true;
                         }
@@ -422,7 +502,9 @@ const FALLBACK_PREF: &[&str] = &[
     "claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-hydrogen", "gpt-5.5", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-4.1",
     "claude-haiku-5-5", "gemini-3.8-flash", "gpt-6-luna", "gpt-4o",
 ];
-const STT_PREF: &[&str] = &["gpt-4o-mini-transcribe", "gpt-transcribe", "gpt-4o-transcribe", "whisper-large-v3-turbo", "whisper-large-v3", "gemini-3.5-flash-lite", "gemini-3.8-flash", "voxtral", "whisper-1"];
+/// Newest first: gpt-live-transcribe heard every request down to 10% volume in Jarvis's tests and
+/// gave its words 0.19-0.44 s after speech ended.
+const STT_PREF: &[&str] = &["gpt-live-transcribe", "gpt-transcribe", "gpt-realtime-whisper", "gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-large-v3-turbo", "whisper-large-v3", "gemini-3.5-flash-lite", "gemini-3.8-flash", "voxtral", "whisper-1"];
 const TTS_PREF: &[&str] = &["gpt-4o-mini-tts", "tts-1", "tts-1-hd"];
 /// The checker: a small, cheap model that sees a screenshot and answers in a word or two
 /// (is the task done, is this step risky). Smallest and fastest first.

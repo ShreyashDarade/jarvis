@@ -340,47 +340,139 @@ async function stopMic(send) {
 $("mic").onclick = () => startMic();
 
 // ---------- models ----------
+// Every model the keys unlock is a card. Each role shows the card in use with that model's own
+// settings (only the ones it takes: a GPT-4.1 has no reasoning setting, a GPT-6 has levels, a
+// realtime model hears and sees by itself); "Change" lays out every card that fits the role.
 const FIT = {
   router: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
   actor: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
   fallback: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
-  stt: (m) => m.stt,
+  stt: (m) => m.stt || m.realtime || m.live,
   tts: (m) => m.tts,
 };
 const ROLES = [
   ["actor", "Acts", "Sees the screen and decides each step."],
   ["fallback", "Backup", "Takes over if the first model fails."],
-  ["router", "Checks", "Small fast model: confirms done and rates risky steps."],
-  ["stt", "Hears you", "Speech to text, streamed."],
-  ["tts", "Speaks", "Reads replies aloud."],
+  ["router", "Checks", "Confirms done and rates risky steps."],
+  ["stt", "Hears you", "Decides how your voice becomes action."],
+  ["tts", "Speaks", "Reads replies aloud (off unless you turn it on)."],
 ];
+const KIND = {
+  realtime: ["Hears and sees", "Hears you and sees the screen itself, then acts. No transcription step."],
+  live: ["Hears, hands over", "Hears you, then hands the work with a screenshot to {acting}, which acts."],
+  transcribe: ["Words first", "Turns your speech into words; {acting} then reads the screen and acts."],
+  chat: ["", ""],
+  voice: ["Voice", "Reads replies aloud."],
+};
+const LEVEL_NAME = { off: "off", none: "none", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "x-high", max: "max" };
+S.pick = null; S.pickQ = "";
+
+function allModels() {
+  return S.models.filter((p) => p.ok && !p.blocked).flatMap((p) => p.models.map((m) => ({ ...m, pname: p.name.replace(" (this PC)", "") })));
+}
+function actingName() { return S.state.voice_front?.acting || S.state.role_labels.actor?.model || "the acting model"; }
+function priceText(m) {
+  const pr = m.profile || {};
+  if (pr.audio_min) return `$${pr.audio_min}/min audio`;
+  if (m.price) return `$${m.price[0]} in · $${m.price[1]} out /1M`;
+  return "price not published";
+}
+function chips(m) {
+  const p = m.profile || {}, out = [];
+  if (p.sees) out.push(["Sees the screen", "on"]);
+  if (p.hears) out.push(["Hears you", "on"]);
+  if (m.chat || p.levels?.length) out.push(p.levels?.length ? [`Reasoning ${LEVEL_NAME[p.levels[0]]}–${LEVEL_NAME[p.levels[p.levels.length - 1]]}`, "on"] : ["No reasoning setting", "off"]);
+  if (p.fast_ok) out.push(["Fast mode", "on"]);
+  if (p.ws_ok) out.push(["WebSocket", "on"]);
+  if (p.cache_kind) out.push([`Cache: ${p.cache_kind}`, "on"]);
+  return out.map(([t, c]) => `<li class="${c}">${esc(t)}</li>`).join("");
+}
+function cardHtml(m, role, current) {
+  const p = m.profile || {}, k = KIND[p.kind] || KIND.chat;
+  const flow = role === "stt" && k[1] ? `<p class="flow"><b>${esc(k[0])}</b> ${esc(k[1].replace("{acting}", actingName()))}</p>` : "";
+  const lat = p.latency_ms != null ? ` · first reply ${(p.latency_ms / 1000).toFixed(2)} s (${p.latency_n} use${p.latency_n === 1 ? "" : "s"})` : "";
+  const name = ROLES.find((r) => r[0] === role)[1];
+  return `<article class="mcard${current ? " sel" : ""}" data-k="${esc(m.provider + "|" + m.id)}">
+    <header><b>${esc(m.id)}</b><span>${esc(m.pname)}</span></header>
+    ${flow}
+    <ul class="chips">${chips(m)}</ul>
+    <div class="meta">${esc(priceText(m) + lat)}</div>
+    ${current ? tuneHtml(m) : `<button class="btn" type="button" data-use>Use for ${esc(name)}</button>`}
+  </article>`;
+}
+function tuneHtml(m) {
+  const p = m.profile || {}, rows = [];
+  if (m.chat || p.kind === "realtime") {
+    rows.push(p.levels?.length
+      ? `<div class="trow"><span>Reasoning</span><div class="seg small" data-t="reasoning">${p.levels.map((l) => `<button type="button" role="radio" aria-checked="${l === p.level}" data-v="${esc(l)}">${esc(LEVEL_NAME[l] || l)}</button>`).join("")}</div></div>`
+      : `<div class="trow"><span>Reasoning</span><em>This model takes no reasoning setting, so none is sent.</em></div>`);
+  }
+  if (p.fast_ok) rows.push(`<div class="trow"><span>Fast mode</span><label class="switch"><input type="checkbox" data-t="fast"${p.fast ? " checked" : ""} aria-label="Fast mode for ${esc(m.id)}"><span></span></label><em>Faster first reply, twice the token price.</em></div>`);
+  if (p.ws_ok) rows.push(`<div class="trow"><span>Connection</span><div class="seg small" data-t="ws"><button type="button" role="radio" aria-checked="${p.ws}" data-v="true">WebSocket</button><button type="button" role="radio" aria-checked="${!p.ws}" data-v="false">HTTP</button></div></div>`);
+  if (p.cache_ctl) rows.push(`<div class="trow"><span>Cache</span><label class="switch"><input type="checkbox" data-t="cache"${p.cache ? " checked" : ""} aria-label="Cache instructions for ${esc(m.id)}"><span></span></label><em>Keeps Jarvis's fixed instructions cached (${esc(p.cache_kind)}).</em></div>`);
+  if (p.learned?.length) rows.push(`<div class="trow"><span>Learned</span><em>Refused reasoning ${esc(p.learned.join(", "))}; not offered.</em></div>`);
+  rows.push(`<p class="adapt">${esc(p.summary || "")}</p>`);
+  if (p.custom) rows.push(`<button class="btn small" type="button" data-reset>Back to this model's defaults</button>`);
+  return `<div class="tune">${rows.join("")}</div>`;
+}
+async function setPref(m, patch) {
+  try {
+    const v = await api("/api/model-prefs", "POST", { provider: m.provider, model: m.id, ...patch });
+    S.state = v.state; S.models = v.models; render();
+  } catch (e) { toast(e.message, 5200); }
+}
+function wireCard(el, m, role) {
+  const use = el.querySelector("[data-use]");
+  if (use) use.onclick = async () => {
+    try {
+      S.state = await api("/api/roles", "POST", { role, provider: m.provider, model: m.id });
+      S.pick = null; render(); toast(`${ROLES.find((r) => r[0] === role)[1]}: ${m.id}`);
+    } catch (e) { toast(e.message, 5200); }
+  };
+  for (const b of el.querySelectorAll('[data-t="reasoning"] button')) b.onclick = () => setPref(m, { reasoning: b.dataset.v });
+  for (const b of el.querySelectorAll('[data-t="ws"] button')) b.onclick = () => setPref(m, { ws: b.dataset.v === "true" });
+  const f = el.querySelector('input[data-t="fast"]'); if (f) f.onchange = () => setPref(m, { fast: f.checked });
+  const c = el.querySelector('input[data-t="cache"]'); if (c) c.onchange = () => setPref(m, { cache: c.checked });
+  const r = el.querySelector("[data-reset]"); if (r) r.onclick = () => setPref(m, { reset: true });
+}
 function rolesRender(target = "roles") {
-  const st = S.state;
-  const all = S.models.filter((p) => p.ok && !p.blocked).flatMap((p) => p.models.map((m) => ({ ...m, pname: p.name })));
-  $(target).innerHTML = "";
+  const st = S.state, all = allModels(), box = $(target);
+  box.innerHTML = "";
   for (const [key, title, help] of ROLES) {
-    const list = all.filter(FIT[key]), cur = st.roles[key], lab = st.role_labels[key];
-    const div = document.createElement("div"); div.className = "role";
-    let body;
-    if (list.length) {
-      const opts = list.map((m) => {
-        const sel = cur && cur.provider === m.provider && cur.model === m.id ? " selected" : "";
-        return `<option value="${esc(m.provider + "|" + m.id)}"${sel}>${esc(m.id)}</option>`;
-      }).join("");
-      const pname = cur ? (all.find((m) => m.provider === cur.provider)?.pname || cur.provider) : "";
-      const price = lab?.price ? `$${lab.price[0]} in · $${lab.price[1]} out /1M` : lab ? "price not published" : "";
-      body = `<select aria-label="${title} model">${opts}</select><span class="price">${esc([pname, price].filter(Boolean).join(" · "))}</span>${lab?.adapt ? `<span class="adapt">Adapted: ${esc(lab.adapt)}</span>` : ""}`;
-    } else {
-      body = `<span class="none">${key === "stt" ? "needs OpenAI, Groq, Gemini or Mistral" : key === "tts" ? "needs an OpenAI key" : "add a key below"}</span>`;
+    const list = all.filter(FIT[key]), cur = st.roles[key];
+    const curM = cur && list.find((m) => m.provider === cur.provider && m.id === cur.model);
+    const row = document.createElement("section"); row.className = "rolerow";
+    const open = S.pick === key + "@" + target;
+    row.innerHTML = `<div class="rolehead"><h3>${title}</h3><p>${help}</p>
+        ${list.length > 1 ? `<button class="btn small" type="button" data-pick aria-expanded="${open}">${open ? "Close" : `Change · ${list.length} models`}</button>` : ""}</div>
+      <div class="rolecur">${curM ? cardHtml(curM, key, true) : `<span class="none">${key === "stt" ? "Needs an OpenAI, Groq, Gemini or Mistral key." : key === "tts" ? "Needs an OpenAI key." : "Add a key below."}</span>`}</div>`;
+    if (curM) wireCard(row.querySelector(".mcard"), curM, key);
+    const pb = row.querySelector("[data-pick]");
+    if (pb) pb.onclick = () => { S.pick = open ? null : key + "@" + target; S.pickQ = ""; render(); };
+    if (open) {
+      const pick = document.createElement("div"); pick.className = "picker";
+      pick.innerHTML = `<input type="search" placeholder="Filter ${list.length} models" aria-label="Filter models" value="${esc(S.pickQ)}"><div class="mgrid"></div>`;
+      const grid = pick.querySelector(".mgrid"), q = pick.querySelector("input");
+      const order = { realtime: 0, live: 1, transcribe: 2 };
+      const sorted = [...list].sort((a, b) => (order[a.profile?.kind] ?? 3) - (order[b.profile?.kind] ?? 3)
+        || ((a.profile?.latency_ms ?? 1e9) - (b.profile?.latency_ms ?? 1e9)) || a.id.localeCompare(b.id));
+      const fill = () => {
+        const words = S.pickQ.toLowerCase().split(/\s+/).filter(Boolean);
+        grid.innerHTML = "";
+        for (const m of sorted) {
+          if (curM && m.provider === curM.provider && m.id === curM.id) continue;
+          if (words.some((w) => !(m.id + " " + m.pname + " " + (m.profile?.kind || "")).toLowerCase().includes(w))) continue;
+          grid.insertAdjacentHTML("beforeend", cardHtml(m, key, false));
+          wireCard(grid.lastElementChild, m, key);
+        }
+        if (!grid.children.length) grid.innerHTML = `<p class="none">No model matches.</p>`;
+      };
+      q.oninput = () => { S.pickQ = q.value; fill(); };
+      fill();
+      row.appendChild(pick);
+      setTimeout(() => q.focus(), 0);
     }
-    div.innerHTML = `<h3>${title}</h3><p>${help}</p>${body}`;
-    const sel = div.querySelector("select");
-    if (sel) sel.onchange = async () => {
-      const [provider, ...rest] = sel.value.split("|");
-      try { S.state = await api("/api/roles", "POST", { role: key, provider, model: rest.join("|") }); render(); toast(`${title}: ${rest.join("|")}`); }
-      catch (e) { toast(e.message); }
-    };
-    $(target).appendChild(div);
+    box.appendChild(row);
   }
 }
 function providersRender() {
@@ -396,7 +488,7 @@ function providersRender() {
     else st = `<span class="st">${p.local ? "not running on this PC" : "no key"}</span>`;
     const list = p.models.length
       ? `<details><summary>${p.models.length} models</summary><div class="mlist">${p.models.map((m) =>
-          `<span class="mtag${FIT.actor(m) ? " v" : ""}">${esc(m.id)}${FIT.actor(m) ? "<b>sees</b>" : ""}${m.stt ? "<b>hears</b>" : ""}${m.tts ? "<b>speaks</b>" : ""}</span>`).join("")}</div></details>` : "";
+          `<span class="mtag${FIT.actor(m) ? " v" : ""}">${esc(m.id)}${m.profile?.sees ? "<b>sees</b>" : ""}${m.profile?.hears ? "<b>hears</b>" : ""}${m.tts ? "<b>speaks</b>" : ""}</span>`).join("")}</div></details>` : "";
     const src = p.key_source === "environment" ? "from environment" : p.key_source === "saved" ? "saved on this PC, encrypted" : "";
     const key = p.local
       ? `<span class="st">runs locally; no key</span>`

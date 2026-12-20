@@ -128,7 +128,7 @@ async fn set_role(State(app): S, Json(b): Json<RoleBody>) -> Response {
     let Some(r) = app.resolve(&c) else { return bad(StatusCode::BAD_REQUEST, "that model is not in the discovered list") };
     let fits = match b.role.as_str() {
         "actor" | "fallback" | "router" => r.model.actor_ok(),
-        "stt" => r.model.stt,
+        "stt" => r.model.stt || r.model.realtime || r.model.live,
         "tts" => r.model.tts,
         _ => return bad(StatusCode::BAD_REQUEST, "unknown role"),
     };
@@ -154,6 +154,51 @@ async fn set_role(State(app): S, Json(b): Json<RoleBody>) -> Response {
     let me = app.clone();
     tokio::spawn(async move { me.check_roles().await });
     Json(app.state_json()).into_response()
+}
+
+#[derive(Deserialize)]
+struct PrefBody {
+    provider: String,
+    model: String,
+    /// Each field: a value sets it, null resets it to the model's profile, absent leaves it.
+    #[serde(default, deserialize_with = "some")]
+    reasoning: Option<Option<String>>,
+    #[serde(default, deserialize_with = "some")]
+    fast: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "some")]
+    ws: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "some")]
+    cache: Option<Option<bool>>,
+    #[serde(default)]
+    reset: bool,
+}
+fn some<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// The settings on one model's card. A reasoning level must be one the model takes.
+async fn set_model_pref(State(app): S, Json(b): Json<PrefBody>) -> Response {
+    let c = Some(RoleChoice { provider: b.provider.clone(), model: b.model.clone() });
+    let Some(r) = app.resolve(&c) else { return bad(StatusCode::BAD_REQUEST, "that model is not in the discovered list") };
+    if let Some(Some(l)) = &b.reasoning {
+        if !providers::profile::levels(&r.model).contains(l) {
+            return bad(StatusCode::BAD_REQUEST, &format!("{} does not take reasoning level {l}", b.model));
+        }
+    }
+    {
+        let mut s = app.settings.write();
+        let k = providers::profile::pref_key(&b.provider, &b.model);
+        let mut p = if b.reset { Default::default() } else { s.model_prefs.get(&k).cloned().unwrap_or_default() };
+        if let Some(v) = b.reasoning { p.reasoning = v; }
+        if let Some(v) = b.fast { p.fast = v; }
+        if let Some(v) = b.ws { p.ws = v; }
+        if let Some(v) = b.cache { p.cache = v; }
+        crate::util::info("models", format!("{k} card settings: {p:?}"));
+        if p == Default::default() { s.model_prefs.remove(&k); } else { s.model_prefs.insert(k, p); }
+        s.save();
+    }
+    app.bus.emit("state", app.state_json());
+    Json(json!({ "state": app.state_json(), "models": app.catalog_json() })).into_response()
 }
 
 async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
@@ -437,9 +482,15 @@ async fn pump(app: Arc<App>, socket: WebSocket) {
                             mic_opening = true;
                             let (app2, ready) = (app.clone(), mic_ready_tx.clone());
                             tokio::spawn(async move {
-                                let r = match live_choice(&app2) {
-                                    Some((key, model)) => providers::live_stt::start(app2.clone(), key, model).await.map_err(|e| e.to_string()),
-                                    None => Err("live listening needs an OpenAI speech-to-text model in Models".into()),
+                                // Wired by the model on the "Hears you" card: a realtime or live
+                                // session hears and acts; a transcription model gives words first.
+                                let r = if let Some((kind, front)) = app2.voice_front() {
+                                    providers::front::start(app2.clone(), kind, front).await.map_err(|e| e.to_string())
+                                } else {
+                                    match live_choice(&app2) {
+                                        Some((key, model)) => providers::live_stt::start(app2.clone(), key, model).await.map_err(|e| e.to_string()),
+                                        None => Err("live listening needs an OpenAI speech model in Models".into()),
+                                    }
                                 };
                                 let _ = ready.send(r).await;
                             });
@@ -671,6 +722,7 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {
         .route("/api/keys", post(set_key).delete(del_key))
         .route("/api/models/refresh", post(refresh))
         .route("/api/roles", post(set_role))
+        .route("/api/model-prefs", post(set_model_pref))
         .route("/api/settings", post(set_settings))
         .route("/api/memory", axum::routing::delete(clear_notes))
         .route("/api/task", post(task))
