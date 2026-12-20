@@ -74,6 +74,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             if rms > 0.012 {
                                 if !in_speech {
                                     in_speech = true;
+                                    app.speaking.store(true, std::sync::atomic::Ordering::SeqCst);
                                     speech_at = Some(std::time::Instant::now());
                                     partial.clear();
                                     app.bus.emit("listening", json!({ "on": true, "speaking": true }));
@@ -83,6 +84,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                                 let q = *quiet_since.get_or_insert_with(std::time::Instant::now);
                                 if q.elapsed().as_millis() as u64 >= pause_ms {
                                     in_speech = false;
+                                    app.speaking.store(false, std::sync::atomic::Ordering::SeqCst);
                                     quiet_since = None;
                                     app.bus.emit("listening", json!({ "on": true, "speaking": false }));
                                     let _ = up.send(Message::Text(json!({ "type": "input_audio_buffer.append", "audio": base64::engine::general_purpose::STANDARD.encode(&pcm) }).to_string().into())).await;
@@ -107,6 +109,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                     match v["type"].as_str().unwrap_or("") {
                         "input_audio_buffer.speech_started" => {
+                            app.speaking.store(true, std::sync::atomic::Ordering::SeqCst);
                             speech_at = Some(std::time::Instant::now());
                             early = None;
                             app.warm();
@@ -114,6 +117,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             app.bus.emit("listening", json!({ "on": true, "speaking": true }));
                         }
                         "input_audio_buffer.speech_stopped" => {
+                            app.speaking.store(false, std::sync::atomic::Ordering::SeqCst);
                             app.bus.emit("listening", json!({ "on": true, "speaking": false }));
                             let words = partial.trim().to_string();
                             if words.split_whitespace().count() >= 3 && !is_stop(&words) && app.current.lock().is_none() {
@@ -157,8 +161,9 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                                     continue;
                                 }
                             }
-                            // Every sentence is an instruction: it starts, or goes into the to-do list.
-                            app.instruction(text, "spoken");
+                            // Every sentence is an instruction: it starts, or goes into the to-do list
+                            // (a fragment first waits for the rest of its sentence).
+                            app.spoken(text);
                         }
                         "error" => {
                             let m = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();

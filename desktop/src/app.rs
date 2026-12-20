@@ -78,6 +78,9 @@ pub struct App {
     pub hub: Mutex<Option<providers::front::Hub>>,
     /// What the running task was asked to do, as the to-do list shows it.
     pub current_text: Mutex<Option<String>>,
+    /// A spoken fragment waiting for the rest of its sentence ("Then, open" ... "Paint."), and its number.
+    pending_words: Mutex<Option<(String, u64)>>,
+    pending_seq: std::sync::atomic::AtomicU64,
     /// The owner is speaking now (the hub's local level), and when they last stopped (ms since the
     /// epoch). A spoken task does not end while the owner is still talking.
     pub speaking: std::sync::atomic::AtomicBool,
@@ -152,6 +155,8 @@ impl App {
             ws_pool: Arc::new(Default::default()),
             hub: Mutex::new(None),
             current_text: Mutex::new(None),
+            pending_words: Mutex::new(None),
+            pending_seq: std::sync::atomic::AtomicU64::new(0),
             speaking: std::sync::atomic::AtomicBool::new(false),
             spoke_at: std::sync::atomic::AtomicU64::new(0),
         })
@@ -745,6 +750,49 @@ impl App {
         ["gpt-live-transcribe", "gpt-transcribe", "gpt-realtime-whisper", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"]
             .iter()
             .find_map(|w| p.models.iter().find(|m| m.id == *w).map(|m| (key.clone(), m.id.clone())))
+    }
+
+    /// A finished stretch of speech from the listener. A short pause can end it mid-sentence, so a
+    /// fragment ("Then, open") waits for what comes next ("Paint.") before it becomes an instruction.
+    /// A complete sentence (ends in . ? ! and has three words or more), "stop" and "skip" go at once.
+    pub fn spoken(self: &Arc<Self>, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let joined = match self.pending_words.lock().take() {
+            Some((prev, _)) => format!("{prev} {text}"),
+            None => text,
+        };
+        let low = joined.to_lowercase();
+        let bare = low.trim_end_matches(['.', '!', '?', ',']).trim();
+        let instant = crate::agent::instant::is_stop(&joined) || matches!(bare, "skip" | "skip it" | "skip this" | "skip that" | "next" | "next one" | "move on");
+        let complete = joined.trim_end().ends_with(['.', '?', '!']) && joined.split_whitespace().count() >= 3;
+        if instant || complete {
+            self.instruction(joined, "spoken");
+            return;
+        }
+        let seq = self.pending_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::util::debug("todo", format!("holding \"{}\" for the rest of the sentence", crate::util::clip(&joined, 80)));
+        *self.pending_words.lock() = Some((joined, seq));
+        let me = self.clone();
+        tokio::spawn(async move {
+            // The rest of the sentence: 1.2 s after the owner stops talking (at most 8 s in all).
+            let t0 = std::time::Instant::now();
+            let mut quiet = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_secs(8) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if me.speaking.load(Ordering::SeqCst) {
+                    quiet = std::time::Instant::now();
+                } else if quiet.elapsed() >= std::time::Duration::from_millis(1200) {
+                    break;
+                }
+            }
+            let words = { let mut p = me.pending_words.lock(); if p.as_ref().is_some_and(|(_, s)| *s == seq) { p.take().map(|(w, _)| w) } else { None } };
+            if let Some(w) = words {
+                me.instruction(w, "spoken");
+            }
+        });
     }
 
     fn queue_changed(&self) {
