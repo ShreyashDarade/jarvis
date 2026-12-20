@@ -24,7 +24,6 @@ fn needs_local_endpoint(model: &str) -> bool {
     model.contains("live-transcribe") || model.contains("realtime-whisper")
 }
 
-use crate::agent::instant::is_stop;
 
 /// Opens a session and returns the sender for audio frames. Dropping the sender ends it.
 pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Sender<Vec<u8>>> {
@@ -56,15 +55,22 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
         let mut bytes_sent: u64 = 0;
         let mut speech_at: Option<std::time::Instant> = None;
         let (mut in_speech, mut quiet_since): (bool, Option<std::time::Instant>) = (false, None);
-        // Early start: when speech stops and the words heard so far already make a task, it starts
-        // then instead of after the final transcript (a few hundred ms sooner). The final words
-        // then either match (nothing more to do) or steer the task with the correction.
-        let mut early: Option<String> = None;
+        // Jarvis ends each utterance itself: only speech goes to the service, with the last
+        // ~0.3 s before it (so the first word is not clipped). Silence is never sent, so a command
+        // after a long quiet is not a long clip, and listening is billed for speech only.
+        let mut preroll: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+        let mut preroll_bytes = 0usize;
+        let mut speech_started = std::time::Instant::now();
+        // When the microphone goes off: the last utterance is committed and its words awaited.
+        let mut closing: Option<tokio::time::Instant> = None;
+        let mut uncommitted = false;
         loop {
             tokio::select! {
-                frame = rx.recv() => match frame {
+                frame = rx.recv(), if closing.is_none() => match frame {
                     Some(pcm) => {
-                        bytes_sent += pcm.len() as u64;
+                        if !local_end {
+                            bytes_sent += pcm.len() as u64;
+                        }
                         // Models without their own end-of-speech detection: speech is a run of
                         // louder frames; a pause of `pause_ms` after it ends the utterance.
                         if local_end {
@@ -74,6 +80,13 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             if rms > 0.012 {
                                 if !in_speech {
                                     in_speech = true;
+                                    speech_started = std::time::Instant::now();
+                                    // The lead-in first, then this frame.
+                                    for f in preroll.drain(..) {
+                                        bytes_sent += f.len() as u64;
+                                        let _ = up.send(Message::Text(json!({ "type": "input_audio_buffer.append", "audio": base64::engine::general_purpose::STANDARD.encode(&f) }).to_string().into())).await;
+                                    }
+                                    preroll_bytes = 0;
                                     app.speaking.store(true, std::sync::atomic::Ordering::SeqCst);
                                     speech_at = Some(std::time::Instant::now());
                                     partial.clear();
@@ -82,18 +95,34 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                                 quiet_since = None;
                             } else if in_speech {
                                 let q = *quiet_since.get_or_insert_with(std::time::Instant::now);
-                                if q.elapsed().as_millis() as u64 >= pause_ms {
+                                // A pause ends it; so does 30 s of speech (steady noise must not hold it open).
+                                if q.elapsed().as_millis() as u64 >= pause_ms || speech_started.elapsed() > std::time::Duration::from_secs(30) {
                                     in_speech = false;
                                     app.speaking.store(false, std::sync::atomic::Ordering::SeqCst);
                                     quiet_since = None;
                                     app.bus.emit("listening", json!({ "on": true, "speaking": false }));
+                                    bytes_sent += pcm.len() as u64;
                                     let _ = up.send(Message::Text(json!({ "type": "input_audio_buffer.append", "audio": base64::engine::general_purpose::STANDARD.encode(&pcm) }).to_string().into())).await;
                                     if up.send(Message::Text(json!({ "type": "input_audio_buffer.commit" }).to_string().into())).await.is_err() {
                                         break;
                                     }
+                                    uncommitted = false;
                                     continue;
                                 }
                             }
+                            if !in_speech {
+                                // Not speech: kept only as the next utterance's lead-in.
+                                preroll_bytes += pcm.len();
+                                preroll.push_back(pcm);
+                                while preroll_bytes > 14_400 {
+                                    if let Some(f) = preroll.pop_front() { preroll_bytes -= f.len(); } else { break }
+                                }
+                                continue;
+                            }
+                            uncommitted = true;
+                        }
+                        if local_end {
+                            bytes_sent += pcm.len() as u64;
                         }
                         let ev = json!({ "type": "input_audio_buffer.append", "audio": base64::engine::general_purpose::STANDARD.encode(&pcm) });
                         if up.send(Message::Text(ev.to_string().into())).await.is_err() {
@@ -101,8 +130,20 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             break;
                         }
                     }
-                    None => break, // microphone off
+                    None => {
+                        // Microphone off: what was said last is committed and its words awaited,
+                        // so a command spoken just before muting is not lost.
+                        app.speaking.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if local_end && (in_speech || uncommitted) {
+                            in_speech = false;
+                            let _ = up.send(Message::Text(json!({ "type": "input_audio_buffer.commit" }).to_string().into())).await;
+                            closing = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(2500));
+                            continue;
+                        }
+                        break;
+                    }
                 },
+                _ = async { match closing { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => break,
                 msg = down.next() => {
                     let Some(Ok(msg)) = msg else { warn("voice", "speech service connection ended"); break };
                     let Message::Text(t) = msg else { continue };
@@ -111,7 +152,6 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                         "input_audio_buffer.speech_started" => {
                             app.speaking.store(true, std::sync::atomic::Ordering::SeqCst);
                             speech_at = Some(std::time::Instant::now());
-                            early = None;
                             app.warm();
                             partial.clear();
                             app.bus.emit("listening", json!({ "on": true, "speaking": true }));
@@ -119,14 +159,6 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                         "input_audio_buffer.speech_stopped" => {
                             app.speaking.store(false, std::sync::atomic::Ordering::SeqCst);
                             app.bus.emit("listening", json!({ "on": true, "speaking": false }));
-                            let words = partial.trim().to_string();
-                            if words.split_whitespace().count() >= 3 && !is_stop(&words) && app.current.lock().is_none() {
-                                info("voice", format!("starting early on {} characters heard so far", words.chars().count()));
-                                match app.start_task(words.clone(), None, None) {
-                                    Ok(_) => early = Some(words),
-                                    Err(e) => app.bus.emit("notice", json!({ "text": e })),
-                                }
-                            }
                         }
                         k if k.ends_with("input_audio_transcription.delta") => {
                             partial.push_str(v["delta"].as_str().unwrap_or(""));
@@ -147,23 +179,12 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                             }
                             info("voice", format!("heard {} characters ({} ms after speech began)", text.chars().count(), spoke));
                             app.bus.emit("transcript", json!({ "final": text, "model": model }));
-                            if let Some(e) = early.take() {
-                                let n = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                                if n(&e) == n(&text) {
-                                    info("voice", "final words match the early start");
-                                    continue;
-                                }
-                                if !is_stop(&text) && app.current.lock().is_some() {
-                                    info("voice", "final words differ from the early start: steering the task");
-                                    if let Some(c) = app.current.lock().as_ref() {
-                                        c.shared.steer(format!("Correction, the owner actually said: {text}"));
-                                    }
-                                    continue;
-                                }
-                            }
                             // Every sentence is an instruction: it starts, or goes into the to-do list
                             // (a fragment first waits for the rest of its sentence).
                             app.spoken(text);
+                            if closing.is_some() {
+                                break;
+                            }
                         }
                         "error" => {
                             let m = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
@@ -182,6 +203,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
             }
         }
         charge(&app, &model, bytes_sent);
+        app.speaking.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = up.close().await;
         info("voice", "listening session closed");
         app.bus.emit("listening", json!({ "on": false }));

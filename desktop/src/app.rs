@@ -78,6 +78,8 @@ pub struct App {
     pub hub: Mutex<Option<providers::front::Hub>>,
     /// What the running task was asked to do, as the to-do list shows it.
     pub current_text: Mutex<Option<String>>,
+    /// The to-do keeper: every instruction goes through it, in order (agent/todo.rs).
+    todo: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agent::todo::Msg>>,
     /// A spoken fragment waiting for the rest of its sentence ("Then, open" ... "Paint."), and its number.
     pending_words: Mutex<Option<(String, u64)>>,
     pending_seq: std::sync::atomic::AtomicU64,
@@ -155,6 +157,7 @@ impl App {
             ws_pool: Arc::new(Default::default()),
             hub: Mutex::new(None),
             current_text: Mutex::new(None),
+            todo: std::sync::OnceLock::new(),
             pending_words: Mutex::new(None),
             pending_seq: std::sync::atomic::AtomicU64::new(0),
             speaking: std::sync::atomic::AtomicBool::new(false),
@@ -286,9 +289,7 @@ impl App {
                     }
                     hooks::HookEvent::EscTwice => {
                         crate::util::info("hooks", "Escape pressed twice");
-                        if let Some(c) = me.current.lock().as_ref() {
-                            c.shared.stop("Escape pressed twice");
-                        }
+                        me.stop_task("Escape pressed twice");
                         me.overlay.send(crate::win::overlay::Ov::Clear);
                         me.bus.emit("notice", json!({ "text": "Escape twice: stopped." }));
                     }
@@ -612,6 +613,7 @@ impl App {
                 "acting": if k == crate::providers::front::Kind::Live { crate::providers::front::delegate(self).map(|d| d.model.id) } else { Some(r.model.id.clone()) } })),
             "running": running,
             "queue": self.queue.lock().iter().cloned().collect::<Vec<_>>(),
+            "current_task": self.current_text.lock().clone(),
             "interrupted": if running.is_none() { crate::agent::memory::interrupted() } else { None },
             "history_count": crate::agent::memory::history_count(),
             "routines": crate::agent::memory::routines(),
@@ -668,6 +670,12 @@ impl App {
 
     // ---------- tasks ----------
 
+    fn todo(self: &Arc<Self>) -> &tokio::sync::mpsc::UnboundedSender<crate::agent::todo::Msg> {
+        self.todo.get_or_init(|| crate::agent::todo::start(self.clone()))
+    }
+
+    /// An instruction from anywhere (the box, the voice upload, a routine, resume): it goes to the
+    /// to-do keeper, which starts it, adds it to the list or applies it to the running task.
     pub fn start_task(self: &Arc<Self>, text: String, mode: Option<Mode>, target: Option<String>) -> Result<Value, String> {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -676,26 +684,33 @@ impl App {
         if self.settings.read().setup.is_none() {
             return Err("finish the one-time setup first".into());
         }
-        // "stop", "cancel", "never mind": typed or spoken, they stop the task instead of steering it.
-        if crate::agent::instant::is_stop(&text) {
-            let stopped = self.stop_task("stopped by the owner's words");
-            self.bus.emit("notice", json!({ "text": if stopped { "Stopped." } else { "Nothing is running." } }));
-            return Ok(json!({ "stopped": stopped }));
+        let _ = self.todo().send(crate::agent::todo::Msg::Say { text, from: "typed", mode, target, reply: None });
+        Ok(json!({ "accepted": true }))
+    }
+
+    /// Starts a task now. Only the to-do keeper calls this, so two tasks never start at once.
+    pub(crate) fn launch(self: &Arc<Self>, text: String, mode: Option<Mode>, target: Option<String>) -> Result<String, String> {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err("nothing to do".into());
         }
-        // A task is running: the words go through the to-do sorter, never lost.
-        if self.current.lock().is_some() {
-            self.instruction(text, "typed");
-            return Ok(json!({ "sorted": true }));
+        if self.settings.read().setup.is_none() {
+            return Err("finish the one-time setup first".into());
         }
         let id = format!("r{}", now_ms() % 10_000_000);
         let mode = mode.unwrap_or(self.settings.read().mode);
         let shared = Arc::new(RunShared::default());
-        *self.current.lock() = Some(Current { id: id.clone(), shared: shared.clone() });
+        {
+            let mut cur = self.current.lock();
+            if cur.is_some() {
+                return Err("a task is running".into());
+            }
+            *cur = Some(Current { id: id.clone(), shared: shared.clone() });
+        }
         *self.current_text.lock() = Some(text.clone());
         let task = Task { id: id.clone(), text, mode, target, voice: None };
         self.spawn_task(task, shared);
-        self.queue_changed();
-        Ok(json!({ "run": id }))
+        Ok(id)
     }
 
     /// A spoken request a realtime or live voice session is already answering: the task takes
@@ -719,18 +734,19 @@ impl App {
 
     fn spawn_task(self: &Arc<Self>, task: Task, shared: Arc<RunShared>) {
         let me = self.clone();
+        let text = task.text.clone();
         tokio::spawn(async move {
-            runner::run(me.clone(), task, shared).await;
+            // In its own task, so a panic inside it cannot leave Jarvis thinking a task still runs.
+            let run = tokio::spawn(runner::run(me.clone(), task, shared.clone()));
+            if let Err(e) = run.await {
+                crate::util::error("task", format!("the task stopped unexpectedly: {e}"));
+                me.bus.emit("notice", json!({ "text": "The task stopped unexpectedly; see the log." }));
+            }
+            let leftover = shared.unused_steers();
             *me.current.lock() = None;
             *me.current_text.lock() = None;
-            let next = me.queue.lock().pop_front();
             me.bus.emit("state", me.state_json());
-            if let Some(t) = next {
-                crate::util::info("todo", format!("next from the list: \"{}\" ({} more waiting)", crate::util::clip(&t, 100), me.queue.lock().len()));
-                if let Err(e) = me.start_task(t, None, None) {
-                    me.bus.emit("notice", json!({ "text": e }));
-                }
-            }
+            let _ = me.todo().send(crate::agent::todo::Msg::Ended { text, leftover });
         });
     }
 
@@ -753,22 +769,28 @@ impl App {
     }
 
     /// A finished stretch of speech from the listener. A short pause can end it mid-sentence, so a
-    /// fragment ("Then, open") waits for what comes next ("Paint.") before it becomes an instruction.
-    /// A complete sentence (ends in . ? ! and has three words or more), "stop" and "skip" go at once.
+    /// fragment ("Then, open") waits for what comes next ("Paint.") before it becomes an
+    /// instruction. A sentence that ends in . ? or !, "stop" and "skip" go at once.
     pub fn spoken(self: &Arc<Self>, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() {
+            return;
+        }
+        // "Stop" / "skip" on their own act at once, and a stop drops a waiting fragment.
+        let bare = text.to_lowercase();
+        let bare = bare.trim_end_matches(['.', '!', '?', ',']).trim();
+        if crate::agent::instant::is_stop(&text) || matches!(bare, "skip" | "skip it" | "skip this" | "skip that" | "next one" | "move on") {
+            if let Some((frag, _)) = self.pending_words.lock().take() {
+                crate::util::info("todo", format!("dropped the unfinished \"{}\" for \"{}\"", crate::util::clip(&frag, 60), crate::util::clip(&text, 30)));
+            }
+            self.instruction(text, "spoken");
             return;
         }
         let joined = match self.pending_words.lock().take() {
             Some((prev, _)) => format!("{prev} {text}"),
             None => text,
         };
-        let low = joined.to_lowercase();
-        let bare = low.trim_end_matches(['.', '!', '?', ',']).trim();
-        let instant = crate::agent::instant::is_stop(&joined) || matches!(bare, "skip" | "skip it" | "skip this" | "skip that" | "next" | "next one" | "move on");
-        let complete = joined.trim_end().ends_with(['.', '?', '!']) && joined.split_whitespace().count() >= 3;
-        if instant || complete {
+        if joined.trim_end().ends_with(['.', '?', '!']) {
             self.instruction(joined, "spoken");
             return;
         }
@@ -795,119 +817,31 @@ impl App {
         });
     }
 
-    fn queue_changed(&self) {
+    pub(crate) fn queue_changed(&self) {
         let q: Vec<String> = self.queue.lock().iter().cloned().collect();
         self.bus.emit("queue", json!({ "queue": q, "current": self.current_text.lock().clone() }));
     }
 
-    /// Every instruction, spoken or typed, comes here. Nothing running: it starts. A task running:
-    /// it is sorted into the to-do list (added at the end or the front, a change to the running
-    /// task, a stop or skip, or the removal of a waiting item) and never dropped. When in doubt it is
-    /// added to the end of the list.
+    /// Every instruction, spoken or typed, goes to the to-do keeper (agent/todo.rs), in order.
     pub fn instruction(self: &Arc<Self>, text: String, from: &'static str) {
-        let text = text.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        crate::util::info("todo", format!("{from} instruction: \"{}\"", crate::util::clip(&text, 160)));
-        self.bus.emit("instruction", json!({ "text": text, "from": from }));
-        let busy = self.current.lock().is_some();
-        if !busy {
-            if let Err(e) = self.start_task(text, None, None) {
-                self.bus.emit("notice", json!({ "text": e }));
-            }
-            return;
-        }
-        let low = text.to_lowercase();
-        let low = low.trim_end_matches(['.', '!', '?']).trim();
-        // Fast rules first: no model call for the clear cases.
-        if crate::agent::instant::is_stop(&text) {
-            let n = { let mut q = self.queue.lock(); let n = q.len(); q.clear(); n };
-            self.stop_task("stopped by the owner's words");
-            self.bus.emit("notice", json!({ "text": if n > 0 { format!("Stopped, and cleared {n} waiting.") } else { "Stopped.".to_string() } }));
-            crate::util::info("todo", format!("stop: current task stopped, {n} waiting cleared"));
-            self.queue_changed();
-            return;
-        }
-        if matches!(low, "skip" | "skip it" | "skip this" | "skip that" | "next" | "next one" | "move on") {
-            self.stop_task("skipped by the owner");
-            self.bus.emit("notice", json!({ "text": "Skipped; moving to the next." }));
-            crate::util::info("todo", "skip: current task stopped, the list goes on");
-            return;
-        }
-        if let Some(next) = queued_words(&text) {
-            self.queue.lock().push_back(next.clone());
-            crate::util::info("todo", format!("added to the end: \"{}\"", crate::util::clip(&next, 100)));
-            self.bus.emit("notice", json!({ "text": format!("Added: {}", crate::util::clip(&next, 80)) }));
-            self.queue_changed();
-            return;
-        }
-        // Otherwise the checker model decides what the words mean for the list.
-        let me = self.clone();
-        tokio::spawn(async move { me.sort_instruction(text).await });
-    }
-
-    async fn sort_instruction(self: &Arc<Self>, text: String) {
-        let current = self.current_text.lock().clone().unwrap_or_default();
-        let queue: Vec<String> = self.queue.lock().iter().cloned().collect();
-        let list = queue.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t)).collect::<Vec<_>>().join("\n");
-        let system = "You keep the to-do list of an assistant that works a Windows PC. The owner just said something while a task is running. Decide what it means and reply with one line of JSON only: {\"action\": \"add\" | \"add_first\" | \"change_current\" | \"stop_current\" | \"remove\", \"index\": <number of the waiting item, for remove>, \"text\": \"<the task in the owner's words>\"}. add: a new task after the others. add_first: a new task to do next, before the others (they say first, next, before that, urgent). change_current: it corrects or adds detail to the running task (\"no, the other folder\", \"make it bigger\", \"use black\"). stop_current: it says to stop or skip only the running task. remove: it cancels one waiting item.";
-        let user = format!("Running task: {}\nWaiting:\n{}\nThe owner said: {}", if current.is_empty() { "(none)" } else { &current }, if list.is_empty() { "(nothing)".to_string() } else { list }, text);
-        let checker = { let s = self.settings.read().clone(); self.resolve(&s.router).or_else(|| self.resolve(&s.actor)) };
-        let t0 = std::time::Instant::now();
-        let reply = match checker {
-            Some(m) => crate::agent::runner::ask(self, &m, system, &user, &[], 120).await.ok(),
-            None => None,
-        };
-        let v: Value = reply.as_deref().and_then(|r| { let a = r.find('{')?; let b = r.rfind('}')?; serde_json::from_str(&r[a..=b]).ok() }).unwrap_or(Value::Null);
-        let action = v["action"].as_str().unwrap_or("add").to_string();
-        let what = v["text"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&text).to_string();
-        crate::util::info("todo", format!("sorted in {} ms as {action}: \"{}\"", t0.elapsed().as_millis(), crate::util::clip(&what, 100)));
-        match action.as_str() {
-            "change_current" => {
-                if let Some(c) = self.current.lock().as_ref() {
-                    c.shared.steer(text.clone());
-                    self.bus.emit("steer", json!({ "run": c.id, "text": text }));
-                } else {
-                    self.queue.lock().push_front(what.clone());
-                }
-                self.bus.emit("notice", json!({ "text": format!("Changing the current task: {}", crate::util::clip(&text, 80)) }));
-            }
-            "stop_current" => {
-                self.stop_task("skipped by the owner");
-                self.bus.emit("notice", json!({ "text": "Stopped the current task; moving to the next." }));
-            }
-            "remove" => {
-                let i = v["index"].as_u64().unwrap_or(0) as usize;
-                let removed = { let mut q = self.queue.lock(); if i >= 1 && i <= q.len() { q.remove(i - 1) } else { None } };
-                self.bus.emit("notice", json!({ "text": match &removed { Some(r) => format!("Removed: {}", crate::util::clip(r, 80)), None => "Nothing like that is waiting.".to_string() } }));
-            }
-            "add_first" => {
-                self.queue.lock().push_front(what.clone());
-                self.bus.emit("notice", json!({ "text": format!("Next up: {}", crate::util::clip(&what, 80)) }));
-            }
-            _ => {
-                self.queue.lock().push_back(what.clone());
-                self.bus.emit("notice", json!({ "text": format!("Added: {}", crate::util::clip(&what, 80)) }));
-            }
-        }
-        // The task may have ended while the words were being sorted: start what is waiting.
-        if self.current.lock().is_none() {
-            if let Some(t) = self.queue.lock().pop_front() {
-                let _ = self.start_task(t, None, None);
-            }
-        }
-        self.queue_changed();
+        let _ = self.todo().send(crate::agent::todo::Msg::Say { text, from, mode: None, target: None, reply: None });
     }
 
     /// Adds a task to the queue (it starts at once when nothing is running).
-    pub fn enqueue(self: &Arc<Self>, text: String) -> Result<Value, String> {
-        if self.current.lock().is_none() {
-            return self.start_task(text, None, None);
+    pub async fn enqueue(self: &Arc<Self>, text: String) -> Result<Value, String> {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err("say or type what Jarvis should do".into());
         }
-        self.queue.lock().push_back(text.trim().to_string());
-        self.bus.emit("queue", json!({ "queue": self.queue.lock().iter().cloned().collect::<Vec<_>>() }));
-        Ok(json!({ "queued": self.queue.lock().len() }))
+        if self.settings.read().setup.is_none() {
+            return Err("finish the one-time setup first".into());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.todo().send(crate::agent::todo::Msg::Enqueue { text, reply: Some(tx) });
+        match rx.await.ok().flatten() {
+            Some(run) => Ok(json!({ "run": run })),
+            None => Ok(json!({ "queued": self.queue.lock().len() })),
+        }
     }
 
     /// Picks up the task that was running when Jarvis last closed.
@@ -920,7 +854,16 @@ impl App {
         self.start_task(format!("{text}{note}"), None, v["target"].as_str().map(String::from))
     }
 
+    /// Stops the running task. A hard stop (the Stop button, Ctrl+Alt+X, Esc twice, "stop") also
+    /// clears the to-do list; a skip ("skipped ...") lets the list go on.
     pub fn stop_task(&self, reason: &str) -> bool {
+        if !reason.starts_with("skip") {
+            let n = { let mut q = self.queue.lock(); let n = q.len(); q.clear(); n };
+            if n > 0 {
+                crate::util::info("todo", format!("cleared {n} waiting ({reason})"));
+                self.queue_changed();
+            }
+        }
         if let Some(c) = self.current.lock().as_ref() {
             crate::util::info("task", format!("stop requested for {}: {reason}", c.id));
             c.shared.stop(reason);
@@ -950,7 +893,8 @@ impl App {
 pub fn queued_words(text: &str) -> Option<String> {
     let t = text.trim();
     let low = t.to_lowercase();
-    for p in ["and then ", "after that, ", "after that ", "afterwards ", "then ", "next, ", "next ", "queue "] {
+    // (Not a bare "next ": "next to the Save button, click Browse" is not a later task.)
+    for p in ["and then ", "after that, ", "after that ", "afterwards ", "then ", "then, ", "next, ", "also ", "also, ", "queue "] {
         if low.starts_with(p) {
             let rest = t[p.len()..].trim().to_string();
             return (!rest.is_empty()).then_some(rest);

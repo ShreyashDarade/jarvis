@@ -46,6 +46,8 @@ pub struct RunShared {
     steer_seq: AtomicU64,
     /// What the owner said, once the voice session has the words.
     heard: Mutex<String>,
+    /// How many steering words the task has taken in so far.
+    steer_used: AtomicU64,
 }
 
 impl RunShared {
@@ -59,6 +61,15 @@ impl RunShared {
     pub fn steer(&self, text: String) {
         self.steering.lock().push(text);
         self.steer_seq.fetch_add(1, Ordering::SeqCst);
+    }
+    /// The task took in every steering word so far.
+    pub fn steers_used(&self) {
+        self.steer_used.store(self.steer_seq.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+    /// Steering words the task has not taken in yet.
+    pub fn unused_steers(&self) -> Vec<String> {
+        let used = self.steer_used.load(Ordering::SeqCst) as usize;
+        self.steering.lock().iter().skip(used).cloned().collect()
     }
     pub fn set_heard(&self, text: &str) {
         let mut h = self.heard.lock();
@@ -1820,6 +1831,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             "elements": ex.els.iter().map(|e| { let (x, y) = ex.map.to_model(e.rect.center().0, e.rect.center().1); json!({ "n": e.n, "role": e.role, "name": e.name, "x": x, "y": y }) }).collect::<Vec<_>>(),
         })); }
         let steering = shared.steering.lock().clone();
+        shared.steers_used();
         let notes = app.settings.read().notes.clone();
         let app_name = app_key(ex.target);
         let tools_line = if settings.policy.allow_commands { super::tools::summary() } else { String::new() };
@@ -2707,7 +2719,8 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 // The owner typed more: it goes in at once and the model answers again.
                 if shared.steer_seq.load(Ordering::SeqCst) != steer_seen {
                     steer_seen = shared.steer_seq.load(Ordering::SeqCst);
-                    let words = shared.steering.lock().last().cloned().unwrap_or_default();
+                    let words = shared.unused_steers().join(" | ");
+                    shared.steers_used();
                     link.send(json!({ "type": item_ev, "item": { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": format!("The owner added: {words}") } ] } })).await;
                     link.cancel().await;
                     link.send(json!({ "type": "response.create" })).await;

@@ -56,7 +56,7 @@ async fn call(app: &Arc<App>, name: &Value, args: &Value) -> Value {
             }
             let wait = args["wait_seconds"].as_u64().unwrap_or(180).min(600);
             let mut sub = app.bus.subscribe();
-            let started = match app.enqueue(task.clone()) {
+            let started = match app.enqueue(task.clone()).await {
                 Ok(v) => v,
                 Err(e) => return text(e, true),
             };

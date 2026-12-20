@@ -83,8 +83,7 @@ async function sendTask(queue) {
   try {
     const r = await api("/api/task", "POST", { text, queue, target: $("bind").value || undefined });
     $("ask").value = "";
-    if (r.steered) toast("Added to the running task");
-    else if (r.queued) toast(`Queued: it runs after the current task (${r.queued} waiting)`);
+    if (r.queued) toast(`Queued: it runs after the current task (${r.queued} waiting)`);
   } catch (err) { toast(err.message, 5200); }
 }
 $("ask-form").addEventListener("submit", (e) => { e.preventDefault(); sendTask(false); });
@@ -632,7 +631,7 @@ function historyStateRender() {
     del.onclick = () => api("/api/routines", "DELETE", { name: x.name }).catch((e) => toast(e.message));
     $("routines").appendChild(li);
   }
-  queueRender(st.queue || []);
+  queueRender(st.queue || [], st.current_task);
   const an = Object.entries(st.app_notes || {});
   $("app-notes-empty").hidden = an.length > 0;
   $("app-notes").innerHTML = an.map(([app, notes]) => `<div class="app-note"><h4>${esc(app)} <button class="text-btn" data-app="${esc(app)}">Delete</button></h4><ol class="notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ol></div>`).join("");

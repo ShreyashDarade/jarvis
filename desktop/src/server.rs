@@ -308,7 +308,7 @@ async fn warm(State(app): S) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 async fn task(State(app): S, Json(b): Json<TaskBody>) -> Response {
-    let r = if b.queue { app.enqueue(b.text) } else { app.start_task(b.text, b.mode, b.target.filter(|t| !t.trim().is_empty())) };
+    let r = if b.queue { app.enqueue(b.text).await } else { app.start_task(b.text, b.mode, b.target.filter(|t| !t.trim().is_empty())) };
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad(StatusCode::CONFLICT, e),
