@@ -2408,7 +2408,9 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     let item_ev = link.item_event();
     crate::util::info("live", format!("{} has the {:?} session ({}, acting {}), {}", task.id, link.kind, link.front, m.model.id, if is_voice { "spoken request" } else { "typed request" }));
     // One screen frame as a conversation item: the picture and the controls it shows.
-    async fn frame_item(app: &Arc<App>, ex: &mut Exec, live: &Arc<Live>, scope: Rect, extra: &str, item_ev: &str) -> Option<(Value, u64, Vec<u8>)> {
+    // The control list is sent only when it changed: a toolbar of 100+ controls repeated with every
+    // frame was most of a task's input (and the conversation keeps every copy).
+    async fn frame_item(app: &Arc<App>, ex: &mut Exec, live: &Arc<Live>, scope: Rect, extra: &str, item_ev: &str, last_els: &mut String) -> Option<(Value, u64, Vec<u8>)> {
         let f = live.frame()?;
         let f2 = f.clone();
         // GPT-Live sessions keep every frame (4 MB in all), so theirs are smaller.
@@ -2418,7 +2420,13 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
         ex.map = Map { src: f.raw.src, iw, ih, grid: false };
         ex.seen = tokio::task::spawn_blocking(sys::all_window_ids).await.unwrap_or_default();
         let els = element_lines(&ex.els, &ex.map);
-        let text = format!("{extra}Screen frame #{} ({iw}x{ih} px). Elements (#N role \"name\" @x,y wxh):\n{}", f.seq, if els.is_empty() { "none readable; use coordinates\n".into() } else { els });
+        let text = if !els.is_empty() && els == *last_els {
+            format!("{extra}Screen frame #{} ({iw}x{ih} px). Elements: the same as in the previous frame (same numbers and places).\n", f.seq)
+        } else {
+            let t = format!("{extra}Screen frame #{} ({iw}x{ih} px). Elements (#N role \"name\" @x,y wxh):\n{}", f.seq, if els.is_empty() { "none readable; use coordinates\n".to_string() } else { els.clone() });
+            *last_els = els;
+            t
+        };
         app.bus.emit("frame", json!({ "run": ex.run, "turn": 0, "seq": f.seq, "jpeg": img, "w": iw, "h": ih, "grid": false, "age_ms": f.at.elapsed().as_millis() as u64,
             "elements": ex.els.iter().map(|e| { let (x, y) = ex.map.to_model(e.rect.center().0, e.rect.center().1); json!({ "n": e.n, "role": e.role, "name": e.name, "x": x, "y": y }) }).collect::<Vec<_>>() }));
         Some((json!({ "type": item_ev, "item": { "type": "message", "role": "user", "content": [
@@ -2426,6 +2434,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     }
     let scope = scope_of(ex.target);
     *live.scope.lock() = scope;
+    let mut last_els = String::new();
     let (mut sent_seq, mut sent_thumb);
     if is_voice {
         // The session already has the owner's voice and the screen they saw, and is answering.
@@ -2447,7 +2456,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
         let first = format!("Task (typed by the owner): {}\n{}{}", task.text,
             if settings.custom_instructions.trim().is_empty() { String::new() } else { format!("Owner's standing instructions: {}\n", settings.custom_instructions.trim()) },
             if notes.is_empty() { String::new() } else { format!("Notes: {notes}\n") });
-        let Some((item, seq, th)) = frame_item(app, ex, live, scope, &first, item_ev).await else { return ("error", "Could not capture the screen.".into(), 0) };
+        let Some((item, seq, th)) = frame_item(app, ex, live, scope, &first, item_ev, &mut last_els).await else { return ("error", "Could not capture the screen.".into(), 0) };
         sent_seq = seq;
         sent_thumb = th;
         link.send_frame(item).await;
@@ -2568,7 +2577,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                                 if live.frame().is_some_and(|f| f.seq != sent_seq && f.at.elapsed() > Duration::from_millis(150)) { break; }
                             }
                         }
-                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "After your actions: ", item_ev).await {
+                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "After your actions: ", item_ev, &mut last_els).await {
                             link.send_frame(item).await;
                             sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                         }
@@ -2608,7 +2617,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                                     }
                                     crate::util::warn("live", format!("{} done refused by the checker: {}", task.id, clip(&why, 120)));
                                     app.bus.emit("notice", json!({ "text": format!("Not done yet: {}", clip(&why, 100)) }));
-                                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), &format!("Not done yet: {why}. The owner asked: {asked}. Finish it, then read the result from the screen. "), item_ev).await {
+                                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), &format!("Not done yet: {why}. The owner asked: {asked}. Finish it, then read the result from the screen. "), item_ev, &mut last_els).await {
                                         link.send_frame(item).await;
                                         sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                                     }
@@ -2676,7 +2685,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                     while hooks::not_quiet().is_some() && !ex.stopped() && w.elapsed() < Duration::from_secs(120) { tokio::time::sleep(Duration::from_millis(100)).await; }
                     ex.int_seen = hooks::INTERRUPTS.load(Ordering::SeqCst);
                     app.bus.emit("resumed", json!({ "run": task.id }));
-                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The owner used the mouse or keyboard; your last answer was cancelled. Look again: ", item_ev).await {
+                    if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The owner used the mouse or keyboard; your last answer was cancelled. Look again: ", item_ev, &mut last_els).await {
                         link.send_frame(item).await;
                         sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                     }
@@ -2698,7 +2707,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 if let Some(f) = live.frame() {
                     let gap = if item_ev == "response.item.create" { 2000 } else { 500 };
                     if f.seq != sent_seq && sent_at.elapsed() > Duration::from_millis(gap) && capture::changed_frac(&f.thumb, &sent_thumb) > 0.02 {
-                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The screen changed: ", item_ev).await {
+                        if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The screen changed: ", item_ev, &mut last_els).await {
                             link.send_frame(item).await;
                             crate::util::debug("live", format!("{} frame #{seq} streamed in", task.id));
                             sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
