@@ -1637,7 +1637,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     // With a live model chosen, the task goes into its live session: the screen streams in and
     // each command runs as it streams out. Only without one (no OpenAI key, Only this PC, or the
     // session cannot be reached before anything was done) does the step loop below run.
-    if task.mode == Mode::Auto && escalated.is_none() {
+    if task.mode == Mode::Auto && escalated.is_none() && app.live_for_text() {
         if let Some(link) = app.attach_live().await {
             let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, link).await;
             if r.0 == "escalate" {
@@ -1781,7 +1781,13 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
                     _ => Err("Could not encode the screenshot."),
                 }
             };
-            let controls = async { if target != 0 { app.uia.snapshot(target, scope).await } else { Vec::new() } };
+            // The first step uses the controls read while the owner was still speaking (same
+            // window, same screen area, a few seconds old at most).
+            let early = if turn == 1 { app.prefetch.lock().take().filter(|(at, t, s, _)| at.elapsed() < Duration::from_secs(6) && *t == target && *s == scope) } else { None };
+            if early.is_some() {
+                crate::util::debug("prefetch", format!("{} turn 1 uses the controls read while the owner spoke", task.id));
+            }
+            let controls = async { if let Some((.., els)) = early { els } else if target != 0 { app.uia.snapshot(target, scope).await } else { Vec::new() } };
             let seen = async { tokio::task::spawn_blocking(sys::all_window_ids).await.unwrap_or_default() };
             let (pic, els, seen) = tokio::join!(pic, controls, seen);
             ex.els = els;

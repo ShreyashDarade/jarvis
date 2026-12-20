@@ -78,6 +78,9 @@ pub struct App {
     pub hub: Mutex<Option<providers::front::Hub>>,
     /// What the running task was asked to do, as the to-do list shows it.
     pub current_text: Mutex<Option<String>>,
+    /// The front window's controls, read while the owner was still speaking, for the next task's
+    /// first step (when, which window, which screen area, the controls).
+    pub prefetch: Mutex<Option<(std::time::Instant, isize, crate::win::sys::Rect, Vec<crate::win::uia::El>)>>,
     /// The to-do keeper: every instruction goes through it, in order (agent/todo.rs).
     todo: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agent::todo::Msg>>,
     /// A spoken fragment waiting for the rest of its sentence ("Then, open" ... "Paint."), and its number.
@@ -158,6 +161,7 @@ impl App {
             hub: Mutex::new(None),
             current_text: Mutex::new(None),
             todo: std::sync::OnceLock::new(),
+            prefetch: Mutex::new(None),
             pending_words: Mutex::new(None),
             pending_seq: std::sync::atomic::AtomicU64::new(0),
             speaking: std::sync::atomic::AtomicBool::new(false),
@@ -748,6 +752,39 @@ impl App {
             me.bus.emit("state", me.state_json());
             let _ = me.todo().send(crate::agent::todo::Msg::Ended { text, leftover });
         });
+    }
+
+    /// The owner started speaking: read the front window's controls and open the model connection
+    /// now, so the task that follows does not wait for them (they took 0.2-1.2 s after the words).
+    pub fn prepare_for_words(self: &Arc<Self>) {
+        self.warm();
+        if self.current.lock().is_some() {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let ui = crate::win::hooks::UI_HWND.load(Ordering::Relaxed);
+            let mut target = me.last_external.load(Ordering::Relaxed);
+            if target == 0 || crate::win::sys::info(crate::win::sys::hwnd(target)).is_none() {
+                target = crate::win::sys::windows().into_iter().find(|w| w.hwnd != ui).map(|w| w.hwnd).unwrap_or(0);
+            }
+            if target == 0 {
+                return;
+            }
+            let scope = crate::win::sys::monitor_rect(target);
+            let els = me.uia.snapshot(target, scope).await;
+            crate::util::debug("prefetch", format!("{} controls read while the owner spoke, in {} ms", els.len(), t0.elapsed().as_millis()));
+            *me.prefetch.lock() = Some((std::time::Instant::now(), target, scope, els));
+        });
+    }
+
+    /// Whether a typed or transcribed instruction goes into the live model's session. A realtime
+    /// model does its own work there. A GPT-Live model only relays text to the acting model (its
+    /// session closes after 33 s idle and reopens in 1-1.2 s), so the words go straight to the
+    /// acting model over its open streaming connection instead.
+    pub fn live_for_text(&self) -> bool {
+        matches!(self.voice_front(), Some((providers::front::Kind::Realtime, _)))
     }
 
     /// The transcription model that listens all the time (every sentence becomes an instruction,

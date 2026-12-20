@@ -88,6 +88,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                                     }
                                     preroll_bytes = 0;
                                     app.speaking.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    app.prepare_for_words();
                                     speech_at = Some(std::time::Instant::now());
                                     partial.clear();
                                     app.bus.emit("listening", json!({ "on": true, "speaking": true }));
@@ -152,7 +153,7 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                         "input_audio_buffer.speech_started" => {
                             app.speaking.store(true, std::sync::atomic::Ordering::SeqCst);
                             speech_at = Some(std::time::Instant::now());
-                            app.warm();
+                            app.prepare_for_words();
                             partial.clear();
                             app.bus.emit("listening", json!({ "on": true, "speaking": true }));
                         }
