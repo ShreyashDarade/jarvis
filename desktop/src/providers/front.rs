@@ -330,8 +330,11 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
         if route.as_ref().is_some_and(|r| r.is_closed()) {
             route = None;
             last_used = Instant::now();
-            if sess.as_ref().is_some_and(|s| s.opened.elapsed() > ROTATE_AGE) || ctx_tokens > ROTATE_TOKENS {
-                info("live", format!("replacing the session (context {ctx_tokens} tokens)"));
+            // A GPT-Live session that has carried a task stops hearing new speech (seen in
+            // Jarvis's tests), so each request gets a fresh one; a realtime session is kept
+            // until it is old or large.
+            if kind == Kind::Live || sess.as_ref().is_some_and(|s| s.opened.elapsed() > ROTATE_AGE) || ctx_tokens > ROTATE_TOKENS {
+                info("live", format!("replacing the session after the task (context {ctx_tokens} tokens)"));
                 if let Some(mut s) = sess.take() {
                     let _ = s.up.send(Message::Close(None)).await;
                 }
@@ -444,6 +447,11 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                 let Message::Text(t) = msg else { continue };
                 let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                 let ty = v["type"].as_str().unwrap_or("").to_string();
+                // What the session sends, for the log (audio and word deltas aside).
+                let inner = v.pointer("/event/type").and_then(Value::as_str).unwrap_or("");
+                if !ty.ends_with(".delta") && !inner.ends_with(".delta") && ty != "session.usage.updated" {
+                    crate::util::debug("live", format!("event {ty}{}{}", if inner.is_empty() { String::new() } else { format!(" / {inner}") }, if route.is_some() { " (to the task)" } else { "" }));
+                }
                 if ty == "session.closed" {
                     info("live", format!("the live model closed the session ({}); it reopens on the next request", v["reason"].as_str().unwrap_or("no reason given")));
                     sess = None;
