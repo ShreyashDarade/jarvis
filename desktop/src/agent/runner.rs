@@ -2227,7 +2227,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
 /// "I couldn't ...", "partially done"): it does not count as done.
 pub fn admits_unfinished(summary: &str) -> bool {
     let s = summary.to_lowercase();
-    ["not complete", "incomplete", "not finished", "unfinished", "couldn't", "could not", "can't", "cannot", "unable to", "partially", "partial ", "not done", "failed to", "didn't manage", "did not manage", "gave up", "not able to", "isn't complete", "is not complete", "only started", "started the"]
+    ["not complete", "incomplete", "not finished", "unfinished", "couldn't", "could not", "can't", "cannot", "unable to", "partially", "partial ", "not done", "failed to", "didn't manage", "did not manage", "gave up", "not able to", "isn't complete", "is not complete", "only started"]
         .iter()
         .any(|p| s.contains(p))
 }
