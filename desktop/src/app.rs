@@ -76,6 +76,8 @@ pub struct App {
     /// The live hub for the chosen live model: one open session with the screen and the
     /// microphone streaming in and actions streaming out.
     pub hub: Mutex<Option<providers::front::Hub>>,
+    /// What the running task was asked to do, as the to-do list shows it.
+    pub current_text: Mutex<Option<String>>,
     /// The owner is speaking now (the hub's local level), and when they last stopped (ms since the
     /// epoch). A spoken task does not end while the owner is still talking.
     pub speaking: std::sync::atomic::AtomicBool,
@@ -149,6 +151,7 @@ impl App {
             queue: Mutex::new(Default::default()),
             ws_pool: Arc::new(Default::default()),
             hub: Mutex::new(None),
+            current_text: Mutex::new(None),
             speaking: std::sync::atomic::AtomicBool::new(false),
             spoke_at: std::sync::atomic::AtomicU64::new(0),
         })
@@ -174,22 +177,6 @@ impl App {
     /// starts a new one.
     pub fn reset_hub(&self) {
         *self.hub.lock() = None;
-    }
-
-    /// The microphone's way in when a live model is chosen: frames sent here stream into the hub;
-    /// dropping the sender turns the microphone off there.
-    pub fn hub_mic(self: &Arc<Self>) -> Option<tokio::sync::mpsc::Sender<Vec<u8>>> {
-        let hub = self.hub()?;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
-        tokio::spawn(async move {
-            while let Some(pcm) = rx.recv().await {
-                if hub.send(providers::front::Cmd::Audio(pcm)).await.is_err() {
-                    return;
-                }
-            }
-            let _ = hub.send(providers::front::Cmd::MicOff).await;
-        });
-        Some(tx)
     }
 
     /// A typed request takes the live session. None when there is no live model or its session
@@ -690,28 +677,19 @@ impl App {
             self.bus.emit("notice", json!({ "text": if stopped { "Stopped." } else { "Nothing is running." } }));
             return Ok(json!({ "stopped": stopped }));
         }
-        {
-            let cur = self.current.lock();
-            if let Some(c) = cur.as_ref() {
-                // "then ...", "after that ...", "next ...": a new task once this one ends.
-                if let Some(next) = queued_words(&text) {
-                    self.queue.lock().push_back(next.clone());
-                    crate::util::info("task", format!("queued after {}: {} characters ({} waiting)", c.id, next.chars().count(), self.queue.lock().len()));
-                    self.bus.emit("queue", json!({ "queue": self.queue.lock().iter().cloned().collect::<Vec<_>>() }));
-                    return Ok(json!({ "queued": self.queue.lock().len() }));
-                }
-                crate::util::info("task", format!("steering {} with {} characters", c.id, text.chars().count()));
-                c.shared.steer(text.clone());
-                self.bus.emit("steer", json!({ "run": c.id, "text": text }));
-                return Ok(json!({ "steered": c.id }));
-            }
+        // A task is running: the words go through the to-do sorter, never lost.
+        if self.current.lock().is_some() {
+            self.instruction(text, "typed");
+            return Ok(json!({ "sorted": true }));
         }
         let id = format!("r{}", now_ms() % 10_000_000);
         let mode = mode.unwrap_or(self.settings.read().mode);
         let shared = Arc::new(RunShared::default());
         *self.current.lock() = Some(Current { id: id.clone(), shared: shared.clone() });
+        *self.current_text.lock() = Some(text.clone());
         let task = Task { id: id.clone(), text, mode, target, voice: None };
         self.spawn_task(task, shared);
+        self.queue_changed();
         Ok(json!({ "run": id }))
     }
 
@@ -728,6 +706,7 @@ impl App {
         let shared = Arc::new(RunShared::default());
         *self.current.lock() = Some(Current { id: id.clone(), shared: shared.clone() });
         let mode = self.settings.read().mode;
+        *self.current_text.lock() = Some("Spoken request".into());
         let task = Task { id: id.clone(), text: format!("Spoken request ({})", link.front), mode, target: None, voice: Some(link) };
         self.spawn_task(task, shared);
         Ok(id)
@@ -738,16 +717,139 @@ impl App {
         tokio::spawn(async move {
             runner::run(me.clone(), task, shared).await;
             *me.current.lock() = None;
+            *me.current_text.lock() = None;
             let next = me.queue.lock().pop_front();
             me.bus.emit("state", me.state_json());
             if let Some(t) = next {
-                crate::util::info("task", "starting the next queued task");
-                me.bus.emit("queue", json!({ "queue": me.queue.lock().iter().cloned().collect::<Vec<_>>() }));
+                crate::util::info("todo", format!("next from the list: \"{}\" ({} more waiting)", crate::util::clip(&t, 100), me.queue.lock().len()));
                 if let Err(e) = me.start_task(t, None, None) {
                     me.bus.emit("notice", json!({ "text": e }));
                 }
             }
         });
+    }
+
+    /// The transcription model that listens all the time (every sentence becomes an instruction,
+    /// also while a task runs): the "Live model" card's choice when it is one, else the best one the
+    /// OpenAI key lists.
+    pub fn transcriber(&self) -> Option<(String, String)> {
+        if self.settings.read().local_only {
+            return None;
+        }
+        let key = self.keys.read().get("openai")?;
+        if let Some(c) = self.settings.read().stt.clone().filter(|c| c.provider == "openai" && providers::live_stt::supports(&c.provider, &c.model)) {
+            return Some((key, c.model));
+        }
+        let cat = self.catalog.read();
+        let p = cat.get("openai").filter(|p| p.ok && p.blocked.is_none())?;
+        ["gpt-live-transcribe", "gpt-transcribe", "gpt-realtime-whisper", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"]
+            .iter()
+            .find_map(|w| p.models.iter().find(|m| m.id == *w).map(|m| (key.clone(), m.id.clone())))
+    }
+
+    fn queue_changed(&self) {
+        let q: Vec<String> = self.queue.lock().iter().cloned().collect();
+        self.bus.emit("queue", json!({ "queue": q, "current": self.current_text.lock().clone() }));
+    }
+
+    /// Every instruction, spoken or typed, comes here. Nothing running: it starts. A task running:
+    /// it is sorted into the to-do list (added at the end or the front, a change to the running
+    /// task, a stop or skip, or the removal of a waiting item) and never dropped. When in doubt it is
+    /// added to the end of the list.
+    pub fn instruction(self: &Arc<Self>, text: String, from: &'static str) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        crate::util::info("todo", format!("{from} instruction: \"{}\"", crate::util::clip(&text, 160)));
+        self.bus.emit("instruction", json!({ "text": text, "from": from }));
+        let busy = self.current.lock().is_some();
+        if !busy {
+            if let Err(e) = self.start_task(text, None, None) {
+                self.bus.emit("notice", json!({ "text": e }));
+            }
+            return;
+        }
+        let low = text.to_lowercase();
+        let low = low.trim_end_matches(['.', '!', '?']).trim();
+        // Fast rules first: no model call for the clear cases.
+        if crate::agent::instant::is_stop(&text) {
+            let n = { let mut q = self.queue.lock(); let n = q.len(); q.clear(); n };
+            self.stop_task("stopped by the owner's words");
+            self.bus.emit("notice", json!({ "text": if n > 0 { format!("Stopped, and cleared {n} waiting.") } else { "Stopped.".to_string() } }));
+            crate::util::info("todo", format!("stop: current task stopped, {n} waiting cleared"));
+            self.queue_changed();
+            return;
+        }
+        if matches!(low, "skip" | "skip it" | "skip this" | "skip that" | "next" | "next one" | "move on") {
+            self.stop_task("skipped by the owner");
+            self.bus.emit("notice", json!({ "text": "Skipped; moving to the next." }));
+            crate::util::info("todo", "skip: current task stopped, the list goes on");
+            return;
+        }
+        if let Some(next) = queued_words(&text) {
+            self.queue.lock().push_back(next.clone());
+            crate::util::info("todo", format!("added to the end: \"{}\"", crate::util::clip(&next, 100)));
+            self.bus.emit("notice", json!({ "text": format!("Added: {}", crate::util::clip(&next, 80)) }));
+            self.queue_changed();
+            return;
+        }
+        // Otherwise the checker model decides what the words mean for the list.
+        let me = self.clone();
+        tokio::spawn(async move { me.sort_instruction(text).await });
+    }
+
+    async fn sort_instruction(self: &Arc<Self>, text: String) {
+        let current = self.current_text.lock().clone().unwrap_or_default();
+        let queue: Vec<String> = self.queue.lock().iter().cloned().collect();
+        let list = queue.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t)).collect::<Vec<_>>().join("\n");
+        let system = "You keep the to-do list of an assistant that works a Windows PC. The owner just said something while a task is running. Decide what it means and reply with one line of JSON only: {\"action\": \"add\" | \"add_first\" | \"change_current\" | \"stop_current\" | \"remove\", \"index\": <number of the waiting item, for remove>, \"text\": \"<the task in the owner's words>\"}. add: a new task after the others. add_first: a new task to do next, before the others (they say first, next, before that, urgent). change_current: it corrects or adds detail to the running task (\"no, the other folder\", \"make it bigger\", \"use black\"). stop_current: it says to stop or skip only the running task. remove: it cancels one waiting item.";
+        let user = format!("Running task: {}\nWaiting:\n{}\nThe owner said: {}", if current.is_empty() { "(none)" } else { &current }, if list.is_empty() { "(nothing)".to_string() } else { list }, text);
+        let checker = { let s = self.settings.read().clone(); self.resolve(&s.router).or_else(|| self.resolve(&s.actor)) };
+        let t0 = std::time::Instant::now();
+        let reply = match checker {
+            Some(m) => crate::agent::runner::ask(self, &m, system, &user, &[], 120).await.ok(),
+            None => None,
+        };
+        let v: Value = reply.as_deref().and_then(|r| { let a = r.find('{')?; let b = r.rfind('}')?; serde_json::from_str(&r[a..=b]).ok() }).unwrap_or(Value::Null);
+        let action = v["action"].as_str().unwrap_or("add").to_string();
+        let what = v["text"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&text).to_string();
+        crate::util::info("todo", format!("sorted in {} ms as {action}: \"{}\"", t0.elapsed().as_millis(), crate::util::clip(&what, 100)));
+        match action.as_str() {
+            "change_current" => {
+                if let Some(c) = self.current.lock().as_ref() {
+                    c.shared.steer(text.clone());
+                    self.bus.emit("steer", json!({ "run": c.id, "text": text }));
+                } else {
+                    self.queue.lock().push_front(what.clone());
+                }
+                self.bus.emit("notice", json!({ "text": format!("Changing the current task: {}", crate::util::clip(&text, 80)) }));
+            }
+            "stop_current" => {
+                self.stop_task("skipped by the owner");
+                self.bus.emit("notice", json!({ "text": "Stopped the current task; moving to the next." }));
+            }
+            "remove" => {
+                let i = v["index"].as_u64().unwrap_or(0) as usize;
+                let removed = { let mut q = self.queue.lock(); if i >= 1 && i <= q.len() { q.remove(i - 1) } else { None } };
+                self.bus.emit("notice", json!({ "text": match &removed { Some(r) => format!("Removed: {}", crate::util::clip(r, 80)), None => "Nothing like that is waiting.".to_string() } }));
+            }
+            "add_first" => {
+                self.queue.lock().push_front(what.clone());
+                self.bus.emit("notice", json!({ "text": format!("Next up: {}", crate::util::clip(&what, 80)) }));
+            }
+            _ => {
+                self.queue.lock().push_back(what.clone());
+                self.bus.emit("notice", json!({ "text": format!("Added: {}", crate::util::clip(&what, 80)) }));
+            }
+        }
+        // The task may have ended while the words were being sorted: start what is waiting.
+        if self.current.lock().is_none() {
+            if let Some(t) = self.queue.lock().pop_front() {
+                let _ = self.start_task(t, None, None);
+            }
+        }
+        self.queue_changed();
     }
 
     /// Adds a task to the queue (it starts at once when nothing is running).

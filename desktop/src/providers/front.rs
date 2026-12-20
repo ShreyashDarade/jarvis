@@ -162,7 +162,9 @@ pub fn delegate(app: &App) -> Option<Resolved> {
     Some(Resolved { spec: super::spec("openai")?, model: m, key: app.keys.read().get("openai") })
 }
 
-/// What the hub is asked to do.
+/// What the hub is asked to do. (Microphone audio now goes to the always-on listener, which turns
+/// every sentence into an instruction; the hub keeps its audio path for a session fed with sound.)
+#[allow(dead_code)]
 pub enum Cmd {
     /// Microphone audio, 24 kHz 16-bit mono PCM.
     Audio(Vec<u8>),

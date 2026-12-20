@@ -646,10 +646,16 @@ function historyStateRender() {
   if (it) $("resume-text").textContent = `Jarvis closed during "${(it.text || "").slice(0, 70)}".`;
   requestAnimationFrame(syncPill);
 }
-function queueRender(q) {
+function queueRender(q, current) {
+  q = q || [];
   $("queue-box").hidden = q.length === 0;
   $("queue-list").innerHTML = q.map((t) => `<li>${esc(t)}</li>`).join("");
-  if (S.run && q.length) $("strip-meta").dataset.queue = `${q.length} queued`;
+  // The to-do list in the bar: what runs now, then everything waiting, in order.
+  const items = (current ? [`<li class="now-item">${esc(current)}</li>`] : []).concat(q.map((t) => `<li>${esc(t)}</li>`));
+  $("todo").innerHTML = items.join("");
+  $("todo").hidden = q.length === 0;
+  if (q.length) stripShow(true);
+  requestAnimationFrame(syncPill);
 }
 $("queue-clear").onclick = () => api("/api/queue", "DELETE").catch(() => {});
 $("resume-go").onclick = () => api("/api/resume", "POST").catch((e) => toast(e.message));
@@ -797,7 +803,7 @@ function connect() {
       case "paused": status("paused", "you have control"); break;
       case "resumed": status("working", "working"); if (S.run) stripNow("Carrying on…"); break;
       case "steer": toast("Added: " + data.text); break;
-      case "queue": if (S.state) S.state.queue = data.queue; queueRender(data.queue); break;
+      case "queue": if (S.state) S.state.queue = data.queue; queueRender(data.queue, data.current); break;
       case "helper": { const li = document.createElement("li"); li.className = "said"; li.textContent = `Helper: ${data.answer}`; feedAdd(li); break; }
       case "transcript": {
         const a = $("ask");

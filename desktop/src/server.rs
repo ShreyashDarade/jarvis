@@ -471,13 +471,13 @@ async fn pump(app: Arc<App>, socket: WebSocket) {
                             tokio::spawn(async move {
                                 // Wired by the model on the "Hears you" card: a realtime or live
                                 // session hears and acts; a transcription model gives words first.
-                                let r = if let Some(tx) = app2.hub_mic() {
-                                    Ok(tx)
-                                } else {
-                                    match live_choice(&app2) {
-                                        Some((key, model)) => providers::live_stt::start(app2.clone(), key, model).await.map_err(|e| e.to_string()),
-                                        None => Err("live listening needs an OpenAI speech model in Models".into()),
-                                    }
+                                // The listener runs all the time the microphone is on, also while a
+                                // task works: every sentence becomes an instruction. The live session
+                                // opens now, so the first task starts without waiting for it.
+                                app2.warm();
+                                let r = match app2.transcriber() {
+                                    Some((key, model)) => providers::live_stt::start(app2.clone(), key, model).await.map_err(|e| e.to_string()),
+                                    None => Err("listening needs an OpenAI speech-to-text model (none is listed for the key)".into()),
                                 };
                                 let _ = ready.send(r).await;
                             });
@@ -497,17 +497,6 @@ async fn pump(app: Arc<App>, socket: WebSocket) {
             }
         }
     }
-}
-
-/// The key and model for live listening: the chosen speech-to-text model when it supports the
-/// realtime session.
-fn live_choice(app: &App) -> Option<(String, String)> {
-    let s = app.settings.read().stt.clone()?;
-    if !providers::live_stt::supports(&s.provider, &s.model) {
-        return None;
-    }
-    let key = app.keys.read().get(&s.provider)?;
-    Some((key, s.model))
 }
 
 // ---------- memory, routines, queue, tools ----------

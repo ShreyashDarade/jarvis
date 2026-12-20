@@ -151,18 +151,14 @@ pub async fn start(app: Arc<App>, key: String, model: String) -> Result<mpsc::Se
                                 }
                                 if !is_stop(&text) && app.current.lock().is_some() {
                                     info("voice", "final words differ from the early start: steering the task");
-                                    let _ = app.start_task(format!("Correction, the owner actually said: {text}"), None, None);
+                                    if let Some(c) = app.current.lock().as_ref() {
+                                        c.shared.steer(format!("Correction, the owner actually said: {text}"));
+                                    }
                                     continue;
                                 }
                             }
-                            if is_stop(&text) {
-                                let stopped = app.stop_task("stopped by voice");
-                                app.bus.emit("notice", json!({ "text": if stopped { "Stopped." } else { "Nothing is running." } }));
-                                continue;
-                            }
-                            if let Err(e) = app.start_task(text, None, None) {
-                                app.bus.emit("notice", json!({ "text": e }));
-                            }
+                            // Every sentence is an instruction: it starts, or goes into the to-do list.
+                            app.instruction(text, "spoken");
                         }
                         "error" => {
                             let m = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
