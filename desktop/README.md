@@ -109,22 +109,32 @@ gets:
 - **Fast mode** (`service_tier`), only on models that take it.
 - **Caching:** `prompt_cache_key` (OpenAI) or a cache breakpoint (Anthropic).
 
-**Voice by card.** With a realtime or live card, the microphone streams to that session. A
-screenshot of the working screen goes in as you start to speak. The first sign of an answer starts a
-task, which takes the session over: it runs each `act` call, sends back the results and new
-screenshots, and has the checker confirm "done" before it stands. A fresh session opens for the
-next request.
+**The live hub: how Jarvis works.** One session per live model stays open (`src/providers/front.rs`).
+Three streams run through it at once, as in Skydive:
 
-**Live session (beta, Settings).** One realtime connection per task (`gpt-realtime-2.1`): the screen
-streams in as it changes and actions stream out, the closest a public API comes to a continuous
-video agent. A connection is opened ahead of each task. On six of the bench tasks it was correct six
-times but slower and dearer than the step loop: 2.5–4.5 s per task against 1.4–2.2 s, and $0.118
-against $0.023. It stays off by default.
+- **Video.** While the microphone is on, a frame goes in whenever the screen changes (at most about
+  twice a second), and one with the window's controls goes in as you start to speak. During a task,
+  the task streams frames with their controls. Frames carry item ids, and only the newest three are
+  kept (`conversation.item.delete`), so context and cost per answer stay flat.
+- **Audio.** The microphone streams in continuously. The session's own end-of-speech detection
+  starts an answer, and also lets you interrupt.
+- **Actions.** The model's `act` arguments are decoded as they stream (`streamed_lines`), and each
+  command line runs the moment it is complete. The results go back as the tool's output, with a
+  fresh frame.
+
+A spoken request starts a task when the model begins to answer. A typed request attaches a task to
+the same session. Instant commands and saved routines still run first, with no model. The session
+is replaced between tasks after 25 minutes or 24,000 tokens of context, and closes after 10 minutes
+with the microphone off.
+
+The older loop (one request per step: a screenshot, the reply's lines, the next screenshot) runs
+only when no live model is available. That means no OpenAI key, **Only this PC**, or a session
+that could not be reached before anything was done.
 
 ## How complete it is
 
-Of the 172 planned features, 152 are done, 12 are partly done and 3 are missing (5 do not apply to
-this design): 94.6%. Each feature, with the code that implements it, is in
+Of the 172 planned features, 153 are done, 11 are partly done and 3 are missing (5 do not apply to
+this design): 94.9%. Each feature, with the code that implements it, is in
 [../FEATURE_STATUS.md](../FEATURE_STATUS.md).
 
 ## Safety
@@ -208,9 +218,9 @@ GDI screen copy, DWM, `Windows.Media.Ocr` (text recognition), SAPI 5.4 in-proces
 | Acts | `gpt-6.1-terra` (Fast mode) | Responses API over WebSocket (`wss://api.openai.com/v1/responses`), HTTP Chat Completions as fallback |
 | Backup | `gpt-6.2-sol` | same |
 | Checks (done, risky steps) | `gpt-5.4-nano` | Chat Completions |
-| Hears you | `gpt-live-transcribe` (heard every test request down to 10% volume). Any card fits here. A transcription model gives words, then **Acts** works from screenshots. For `gpt-live-transcribe` and `gpt-realtime-whisper`, which do not detect the end of speech themselves, Jarvis ends each utterance after a 0.45 s pause. A realtime model hears and sees in one session and acts itself. A live model hands the work and a screenshot to **Acts** | Realtime transcription WebSocket (`/v1/realtime?intent=transcription`), `/v1/audio/transcriptions`. Realtime: `/v1/realtime?model=` with server end-of-speech detection. Live: `/v1/live/sessions` with Responses delegation |
+| Live model | `gpt-realtime-2.1`: hears, sees and acts in one session (`gpt-live-1.2` and `-1.1` hand the work with the frames to **Acts**). Your words are shown by `gpt-live-transcribe` inside the session | Realtime WebSocket `/v1/realtime?model=` (server end-of-speech detection), or `/v1/live/sessions` with Responses delegation |
+| Words, without a live model | `gpt-live-transcribe` (also `gpt-transcribe`, `gpt-realtime-whisper`, Groq, Gemini and Mistral speech models) | Realtime transcription WebSocket, `/v1/audio/transcriptions` |
 | Speaks (only with Speak replies on; off by default) | `gpt-4o-mini-tts` | `/v1/audio/speech` |
-| Live session (beta) | `gpt-realtime-2.1` | Realtime WebSocket |
 
 Other providers use their own APIs: Anthropic Messages (`anthropic-version: 2023-06-01`), Gemini
 `streamGenerateContent` (v1beta), and the OpenAI-compatible Chat Completions of OpenRouter, Groq,

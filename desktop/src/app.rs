@@ -71,11 +71,11 @@ pub struct App {
     pub net_at: std::sync::atomic::AtomicU64,
     /// Tasks waiting for the running one to finish ("then ...", or queued from the window).
     pub queue: Mutex<std::collections::VecDeque<String>>,
-    /// A live-session connection opened ahead of the next task (socket, when, model).
-    pub live_spare: Mutex<Option<(crate::agent::runner::LiveWs, std::time::Instant, String)>>,
     /// The persistent OpenAI connection for the acting model.
     pub ws_pool: Arc<crate::providers::ws::Pool>,
-    live_opening: std::sync::atomic::AtomicBool,
+    /// The live hub for the chosen live model: one open session with the screen and the
+    /// microphone streaming in and actions streaming out.
+    pub hub: Mutex<Option<providers::front::Hub>>,
 }
 
 /// Speech to text for any audio Jarvis hears (the microphone upload, the computer's sound):
@@ -143,41 +143,73 @@ impl App {
             probed: Mutex::new(Default::default()),
             net_at: std::sync::atomic::AtomicU64::new(0),
             queue: Mutex::new(Default::default()),
-            live_spare: Mutex::new(None),
             ws_pool: Arc::new(Default::default()),
-            live_opening: std::sync::atomic::AtomicBool::new(false),
+            hub: Mutex::new(None),
         })
     }
 
-    /// Opens the connection to the acting model's provider ahead of a task (the owner clicked the
-    /// text box or the microphone), so the task's first call skips TCP and TLS set-up. Skipped when
-    /// the pooled connection is still fresh.
-    /// With the live session on, keeps one realtime connection open for the next task.
-    pub fn prepare_live(self: &Arc<Self>) {
-        if !self.settings.read().live_session || self.live_spare.lock().as_ref().is_some_and(|s| s.1.elapsed().as_secs() < 20 * 60) {
-            return;
-        }
-        let Some(m) = self.realtime_model() else { return };
-        if self.live_opening.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let me = self.clone();
-        tokio::spawn(async move {
-            let t = std::time::Instant::now();
-            match crate::agent::runner::open_live(m.key.as_deref().unwrap_or(""), &m.model.id).await {
-                Ok(ws) => {
-                    crate::util::debug("live", format!("connection ready for the next task in {} ms", t.elapsed().as_millis()));
-                    *me.live_spare.lock() = Some((ws, std::time::Instant::now(), m.model.id.clone()));
-                }
-                Err(e) => crate::util::warn("live", format!("could not open a connection ahead of time: {e}")),
+    /// The live hub for the chosen live model, started when first needed. None when no live
+    /// model is chosen or reachable (no OpenAI key, Only this PC).
+    pub fn hub(self: &Arc<Self>) -> Option<tokio::sync::mpsc::Sender<providers::front::Cmd>> {
+        let (kind, front) = self.voice_front()?;
+        let mut h = self.hub.lock();
+        if let Some(hub) = h.as_ref() {
+            if hub.model == front.model.id && !hub.tx.is_closed() {
+                return Some(hub.tx.clone());
             }
-            me.live_opening.store(false, Ordering::SeqCst);
-        });
+        }
+        let hub = providers::front::spawn(self.clone(), kind, front);
+        let tx = hub.tx.clone();
+        *h = Some(hub);
+        Some(tx)
     }
 
+    /// Ends the hub (its session's instructions follow settings that changed). The next request
+    /// starts a new one.
+    pub fn reset_hub(&self) {
+        *self.hub.lock() = None;
+    }
+
+    /// The microphone's way in when a live model is chosen: frames sent here stream into the hub;
+    /// dropping the sender turns the microphone off there.
+    pub fn hub_mic(self: &Arc<Self>) -> Option<tokio::sync::mpsc::Sender<Vec<u8>>> {
+        let hub = self.hub()?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
+        tokio::spawn(async move {
+            while let Some(pcm) = rx.recv().await {
+                if hub.send(providers::front::Cmd::Audio(pcm)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = hub.send(providers::front::Cmd::MicOff).await;
+        });
+        Some(tx)
+    }
+
+    /// A typed request takes the live session. None when there is no live model or its session
+    /// cannot be reached; the step loop runs then.
+    pub async fn attach_live(self: &Arc<Self>) -> Option<providers::front::Link> {
+        let hub = self.hub()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        hub.send(providers::front::Cmd::Attach(tx)).await.ok()?;
+        match tokio::time::timeout(std::time::Duration::from_secs(12), rx).await {
+            Ok(Ok(Ok(link))) => Some(link),
+            Ok(Ok(Err(e))) => {
+                crate::util::warn("live", format!("live session not available: {e}"));
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The owner is about to speak or type: open the live session (or the acting model's
+    /// connection) now, so the request skips connection set-up.
     pub fn warm(self: &Arc<Self>) {
         use std::sync::atomic::Ordering;
-        self.prepare_live();
+        if let Some(h) = self.hub() {
+            let _ = h.try_send(providers::front::Cmd::Warm);
+            return;
+        }
         let now = now_ms();
         if now.saturating_sub(self.net_at.load(Ordering::Relaxed)) < 45_000 {
             return;
@@ -422,8 +454,10 @@ impl App {
             changed |= d != s.fallback;
             s.fallback = d;
         }
-        if !self.exists(&s.stt, |m| m.stt || m.realtime || m.live) {
-            let d = providers::default_stt(&refs).and_then(choice);
+        // The live model hears and watches; a transcription model only where no live model exists.
+        let has_live = refs.iter().any(|m| m.realtime || m.live);
+        if !self.exists(&s.stt, |m| m.realtime || m.live || (m.stt && !has_live)) {
+            let d = providers::default_live(&refs).or_else(|| providers::default_stt(&refs)).and_then(choice);
             changed |= d != s.stt;
             s.stt = d;
         }
@@ -442,24 +476,6 @@ impl App {
             let f = |c: &Option<RoleChoice>| c.as_ref().map(|c| format!("{}/{}", c.provider, c.model)).unwrap_or_else(|| "none".into());
             crate::util::info("roles", format!("actor {} · fallback {} · checker {} · voice in {} · voice out {}", f(&s.actor), f(&s.fallback), f(&s.router), f(&s.stt), f(&s.tts)));
         }
-    }
-
-    /// The realtime model for the live session mode: the one chosen on the "Hears you" card when
-    /// it is a realtime model, else the newest full (not mini) realtime model the key unlocks.
-    pub fn realtime_model(&self) -> Option<Resolved> {
-        let spec = providers::spec("openai")?;
-        if self.settings.read().local_only {
-            return None;
-        }
-        if let Some(r) = self.resolve(&self.settings.read().stt).filter(|r| r.model.realtime) {
-            return Some(r);
-        }
-        let key = self.keys.read().get("openai")?;
-        let cat = self.catalog.read();
-        let p = cat.get("openai").filter(|p| p.ok && p.blocked.is_none())?;
-        // The newest undated release: "gpt-realtime-2.1" over "gpt-realtime-2" and "gpt-realtime".
-        let m = p.models.iter().filter(|m| m.realtime && !m.id.contains("-20") && !m.id.contains("mini")).max_by(|a, b| a.id.cmp(&b.id))?.clone();
-        Some(Resolved { spec, model: m, key: Some(key) })
     }
 
     /// How the microphone is wired, from the model on the "Hears you" card.
@@ -587,7 +603,7 @@ impl App {
                 "mode": s.mode, "policy": s.policy, "speed": s.speed,
                 "max_turns": s.max_turns, "max_seconds": s.max_seconds, "show_jarvis_to_model": s.show_jarvis_to_model,
                 "cost_warn_usd": s.cost_warn_usd, "cost_cap_usd": s.cost_cap_usd, "custom_instructions": s.custom_instructions,
-                "speak_replies": s.speak_replies, "image_edge": s.image_edge, "fast_mode": s.fast_mode, "workspace": s.workspace, "all_displays": s.all_displays, "ws_mode": s.ws_mode, "quick_endpoint": s.quick_endpoint, "live_session": s.live_session, "realtime_model": self.realtime_model().map(|m| m.model.id), "local_only": s.local_only, "update_url": s.update_url, "verify_done": s.verify_done, "risk_check": s.risk_check,
+                "speak_replies": s.speak_replies, "image_edge": s.image_edge, "fast_mode": s.fast_mode, "workspace": s.workspace, "all_displays": s.all_displays, "ws_mode": s.ws_mode, "quick_endpoint": s.quick_endpoint, "local_only": s.local_only, "update_url": s.update_url, "verify_done": s.verify_done, "risk_check": s.risk_check,
             },
             "notes": s.notes,
             "roles": { "actor": s.actor, "fallback": s.fallback, "router": s.router, "stt": s.stt, "tts": s.tts },

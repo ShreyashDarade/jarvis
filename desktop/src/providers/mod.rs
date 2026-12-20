@@ -555,6 +555,16 @@ pub fn default_stt<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
     let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.stt).collect();
     pick(&v, STT_PREF, None)
 }
+/// The live model: gpt-realtime-2.1 hears, sees and acts in one session; in Jarvis's spoken tests
+/// it ran its first command 1.0-1.8 s after speech ended and was right 3 times out of 3.
+const LIVE_PREF: &[&str] = &["gpt-realtime-2.1", "gpt-realtime-2", "gpt-live-1.2", "gpt-realtime", "gpt-live-1.1"];
+pub fn default_live<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
+    let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.realtime || m.live).collect();
+    if v.is_empty() {
+        return None;
+    }
+    pick(&v, LIVE_PREF, None)
+}
 pub fn default_router<'a>(all: &[&'a ModelInfo]) -> Option<&'a ModelInfo> {
     let v: Vec<&ModelInfo> = all.iter().copied().filter(|m| m.actor_ok()).collect();
     pick(&v, ROUTER_PREF, None)

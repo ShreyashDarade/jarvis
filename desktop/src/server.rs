@@ -128,7 +128,8 @@ async fn set_role(State(app): S, Json(b): Json<RoleBody>) -> Response {
     let Some(r) = app.resolve(&c) else { return bad(StatusCode::BAD_REQUEST, "that model is not in the discovered list") };
     let fits = match b.role.as_str() {
         "actor" | "fallback" | "router" => r.model.actor_ok(),
-        "stt" => r.model.stt || r.model.realtime || r.model.live,
+        // The live model hears and watches; a transcription model only where no live model exists.
+        "stt" => r.model.realtime || r.model.live || (r.model.stt && !app.catalog.read().values().any(|p| p.models.iter().any(|m| m.realtime || m.live))),
         "tts" => r.model.tts,
         _ => return bad(StatusCode::BAD_REQUEST, "unknown role"),
     };
@@ -261,9 +262,6 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
         if let Some(b) = v.get("ws_mode").and_then(Value::as_bool) {
             s.ws_mode = b;
         }
-        if let Some(b) = v.get("live_session").and_then(Value::as_bool) {
-            s.live_session = b;
-        }
         if let Some(b) = v.get("local_only").and_then(Value::as_bool) {
             s.local_only = b;
         }
@@ -283,7 +281,8 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
     app.ensure_defaults();
     let me = app.clone();
     tokio::spawn(async move { me.check_roles().await });
-    app.prepare_live();
+    // The live session's instructions carry the mode and permissions: start a fresh one.
+    app.reset_hub();
     app.bus.emit("state", app.state_json());
     Json(app.state_json())
 }
@@ -498,8 +497,8 @@ async fn pump(app: Arc<App>, socket: WebSocket) {
                             tokio::spawn(async move {
                                 // Wired by the model on the "Hears you" card: a realtime or live
                                 // session hears and acts; a transcription model gives words first.
-                                let r = if let Some((kind, front)) = app2.voice_front() {
-                                    providers::front::start(app2.clone(), kind, front).await.map_err(|e| e.to_string())
+                                let r = if let Some(tx) = app2.hub_mic() {
+                                    Ok(tx)
                                 } else {
                                     match live_choice(&app2) {
                                         Some((key, model)) => providers::live_stt::start(app2.clone(), key, model).await.map_err(|e| e.to_string()),

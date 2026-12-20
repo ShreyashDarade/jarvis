@@ -117,21 +117,30 @@ and Jarvis changes every request to fit that model:
 | Acts | looks at the screen and decides each step | `gpt-6.1-terra` |
 | Backup | takes over if the first model fails | `gpt-6.2-sol` |
 | Checks | double-checks that a task is really finished, and rates risky steps | `gpt-5.4-nano` |
-| Hears you | decides how your voice becomes action (see below) | `gpt-live-transcribe` |
+| Live model | hears you and watches the screen in one open session, and acts (see below) | `gpt-realtime-2.1` |
 | Speaks | reads answers aloud, only if you turn on **Speak replies** (off by default: answers are text) | `gpt-4o-mini-tts` |
 
-The card you pick for **Hears you** decides how a spoken request is handled:
+**How Jarvis works: one live stream.** Like Skydive, Jarvis keeps one session open with the live
+model and runs three streams through it at the same time:
 
-| Kind of card | What happens when you speak | Measured: spoken "calculate 64 times 12 and tell me the answer" |
+- **Your screen** goes in as frames whenever it changes, at most about twice a second. Only the
+  newest three stay in the conversation, so a long session costs no more per answer than a short one.
+- **Your voice** streams in continuously while the microphone is on.
+- **The model's actions** come out whenever it decides to act. Each command runs the moment its
+  line arrives, without waiting for the rest of the reply.
+
+Spoken and typed requests go into the same session, and you can keep talking while it works. A
+small checker model looks at the screen before any task counts as done.
+
+| Live model card | How it acts | Measured: "calculate 64 times 12 and tell me the answer" |
 |---|---|---|
-| Realtime (`gpt-realtime-2.1`, `-2`, `-mini`) | the model hears you and sees the screen itself, then acts; no transcription step | first action 1.0–1.8 s; answer at 4.6–6.4 s; right 3 times out of 3 |
-| Live (`gpt-live-1.2`, `-1.1`) | the model hears you, then hands the work and a screenshot to the **Acts** model, which acts | first action 2.2 s; answer at 11.3 s; right |
-| Transcription (`gpt-live-transcribe`, `gpt-transcribe`, …) | your words appear first (0.3 s), then the **Acts** model reads the screen and acts | first action 2.1 s; answer at 7.8 s; right |
+| Realtime (`gpt-realtime-2.1`, `-2`, `-mini`) | hears you and sees the screen itself | spoken twice in one session: first command 1.1–1.3 s after you stop, answer at 5.0–5.3 s, right both times. Typed "12 plus 30": first command 1.6 s, right |
+| Live (`gpt-live-1.2`, `-1.1`) | hears you, then hands the work and the frames to the **Acts** model | first command 1.4 s, answer at 6.8 s, right |
 
-Each time is from the end of the recording, which was a synthetic voice in a quiet room. The
-realtime model was run three times; the live and transcription models were run once each. An
-earlier version of the realtime model once claimed it had finished after only opening Calculator.
-Since then, a small checker model looks at the screen before any spoken task counts as done.
+The times are from single test runs with a synthetic voice in a quiet room, measured from the end
+of the recording. Only when none of your keys offers a live model (an Anthropic- or Gemini-only
+key, or **Only this PC**) does Jarvis fall back to the older loop: one screenshot and one request
+per step, with speech turned into words first.
 
 Keys from Anthropic, Google Gemini, OpenRouter, Groq, xAI, Mistral and DeepSeek work too, as do
 models running on your own PC through Ollama or LM Studio. Without a voice model, Jarvis uses the
@@ -161,12 +170,12 @@ local working document and is not in the repository). An audit of the code on 19
 
 | Result | Features |
 |---|---|
-| done | 152 |
-| partly done | 12 |
+| done | 153 |
+| partly done | 11 |
 | missing | 3 |
 | does not apply to this design | 5 |
 
-That is **94.6% complete** (counting a partly done feature as half). The row-by-row evidence is in
+That is **94.9% complete** (counting a partly done feature as half). The row-by-row evidence is in
 [FEATURE_STATUS.md](FEATURE_STATUS.md).
 
 The 3 missing features:
@@ -177,8 +186,7 @@ The 3 missing features:
 - **Automatic tests that run without a real screen.** Jarvis is tested by running it for real on
   real tasks instead (`desktop/bench/bench.py`).
 
-The 12 partly done features have something missing: for example, "continuous video" works only as
-a slower beta setting, the code sandbox cannot block network access, and the program is not
+The 11 partly done features have something missing: for example, the code sandbox cannot block network access, and the program is not
 code-signed because that needs a paid certificate.
 
 ## What it is built with

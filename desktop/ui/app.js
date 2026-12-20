@@ -347,20 +347,21 @@ const FIT = {
   router: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
   actor: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
   fallback: (m) => m.chat && !m.deprecated && (m.vision === "yes" || m.vision === "likely"),
-  stt: (m) => m.stt || m.realtime || m.live,
+  // The live model hears and watches; transcription models only where no live model exists.
+  stt: (m) => m.realtime || m.live || (m.stt && !S.models.some((p) => p.ok && !p.blocked && p.models.some((x) => x.realtime || x.live))),
   tts: (m) => m.tts,
 };
 const ROLES = [
   ["actor", "Acts", "Sees the screen and decides each step."],
   ["fallback", "Backup", "Takes over if the first model fails."],
   ["router", "Checks", "Confirms done and rates risky steps."],
-  ["stt", "Hears you", "Decides how your voice becomes action."],
+  ["stt", "Live model", "Hears you and watches the screen in one open session; acts as you speak or type."],
   ["tts", "Speaks", "Reads replies aloud (off unless you turn it on)."],
 ];
 const KIND = {
-  realtime: ["Hears and sees", "Hears you and sees the screen itself, then acts. No transcription step."],
-  live: ["Hears, hands over", "Hears you, then hands the work with a screenshot to {acting}, which acts."],
-  transcribe: ["Words first", "Turns your speech into words; {acting} then reads the screen and acts."],
+  realtime: ["Hears and sees", "Your voice and the screen stream into it continuously; it acts itself, each command running as it streams out."],
+  live: ["Hears, hands over", "Your voice streams into it; it hands the work, with the screen frames, to {acting}, whose commands run as they stream out."],
+  transcribe: ["Words first", "No live model on your keys: your words come first, then {acting} reads the screen and acts."],
   chat: ["", ""],
   voice: ["Voice", "Reads replies aloud."],
 };
@@ -552,9 +553,6 @@ function settingsRender() {
   $("voice-help").textContent = st.role_labels.tts ? `Spoken with ${st.role_labels.tts.model}.` : st.windows_voices?.length ? `Spoken with the Windows voice ${st.windows_voices[0]} on this PC.` : "Replies show as text.";
   const tog = (id, key) => { $(id).checked = !!s[key]; $(id).onchange = (e) => saveSettings({ [key]: e.target.checked }); };
   tog("ws-mode", "ws_mode"); tog("quick-endpoint", "quick_endpoint");
-  tog("live-session", "live_session");
-  $("live-session").disabled = !st.realtime_model;
-  $("live-help").textContent = st.realtime_model ? `One open connection per task with ${st.realtime_model}: the screen streams in as it changes and actions stream out, instead of one request per step.` : "Needs an OpenAI key with a realtime model; none is available now.";
   tog("verify-done", "verify_done"); tog("risk-check", "risk_check"); tog("all-displays", "all_displays"); tog("local-only", "local_only");
   if (document.activeElement !== $("workspace")) $("workspace").value = s.workspace || "";
   $("workspace-save").onclick = async () => { await saveSettings({ workspace: $("workspace").value }); toast(s.workspace ? "Workspace saved" : "Files may change anywhere"); };

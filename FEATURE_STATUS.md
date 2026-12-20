@@ -6,13 +6,13 @@ Read-only audit of `desktop/src/**`, `desktop/ui/**`, `Cargo.toml`, `build.rs`, 
 
 | Status | Count |
 |---|---:|
-| DONE | 152 |
-| PARTIAL | 12 |
+| DONE | 153 |
+| PARTIAL | 11 |
 | MISSING | 3 |
 | N/A | 5 |
 | **Total** | **172** |
 
-Percent = (DONE + 0.5 x PARTIAL) / (172 - N/A) = (152 + 6) / 167 = **94.6%**  (previous audit: 70.7%).
+Percent = (DONE + 0.5 x PARTIAL) / (172 - N/A) = (153 + 5.5) / 167 = **94.9%**  (previous audit: 70.7%).
 
 Conventions:
 - "(by design)" on a DONE row: the catalogue wants an approval prompt or pause; the owner's rule is "permissions once at setup, never prompt", so the one-time Policy that allows or skips (settings.rs:40-63, safety.rs:238-249) is the equivalent. Counted DONE because the gate is real code on every command path.
@@ -28,7 +28,7 @@ Conventions:
 |---|---|---|---|
 | SEE-01 | Pixels to the model | DONE | agent/runner.rs:1666 `capture::encode(.., edge, 72)` (long edge `image_edge`, default 1280, settings.rs:138); image parts built in providers/chat.rs:42-44 (OpenAI), :75-80 (Anthropic), :100 (Gemini) |
 | SEE-02 | Always-current view | DONE | runner.rs:115-140 capture thread every 110 ms, stores a frame on change (capture.rs:84 `changed`) or after 2 s; started at task start (:1535); consumed :1645-1680 |
-| SEE-03 | Continuous video | PARTIAL | No video: no public model takes a stream (catalogue phase L). Closest: Live session (beta, off by default, OpenAI realtime only) streams a new frame whenever the screen changes, at most ~2/s: runner.rs:2140-2340 (frame stream :2321-2331), settings.rs:106, index.html Settings "Live session" |
+| SEE-03 | Continuous video | DONE | The live hub is Jarvis's only way of working when a live model is chosen (no setting): screen frames stream into one open realtime or GPT-Live session whenever the screen changes (at most ~2/s) while the microphone is on and during every task, with a three-frame window (older frames deleted); voice streams continuously; each `act` line runs as it streams in. providers/front.rs (hub), agent/runner.rs `live_session`, `frame_now`, `streamed_lines`. Frames are images, not a video track (GPT-Live's video track needs WebRTC) |
 | SEE-04 | All displays in one picture | DONE | `look all` (dsl.rs:419, runner.rs:774-777) and the "See all displays" setting (settings.rs:108, server.rs:199) capture `sys::virtual_rect()` as one picture (runner.rs:1642). Refinement absent: no "active display large + thumbnails of the others" layout |
 | SEE-05 | Close-up on request | DONE | `inspect X Y W H` dsl.rs:399; runner.rs:590-596 stores the rect, :1685-1697 crops the full-resolution frame (1024 px, q85) as a second image |
 | SEE-06 | List of on-screen controls | DONE | win/uia.rs:93-127 numbered table, `MAX_ELEMENTS` 150 (:14), enabled interactive first (:115); sent via runner.rs:1300-1312 and prompt.rs:191-196. `click "Name"` re-finds the control at click time (runner.rs:1132-1166) |
@@ -263,8 +263,7 @@ Conventions:
 
 ## What remains (PARTIAL and MISSING)
 
-PARTIAL (12):
-- **SEE-03** Continuous video: only the beta, off-by-default Live session streams change-driven frames into an OpenAI realtime connection; no public model takes video.
+PARTIAL (11):
 - **SEE-10** Bind to one app: capture is a screen rectangle of the window, so an overlapping window appears in the picture (no PrintWindow). The UI picker, bound-window refusal and handle+pid+start-time check are done.
 - **TALK-07** Starts before you finish speaking: starts at the first pause on partial words, not during speech.
 - **LOOP-12** Sub-agents: `delegate` helpers are read-only analysers; no coding sub-agent.

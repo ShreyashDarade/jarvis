@@ -1492,8 +1492,7 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
             }
         }
         let _guard = StopCap(live.clone());
-        let m = link.actor.clone();
-        return live_session(app, task, shared, ex, settings, &scope_of, started, &live, m, Some(link)).await;
+        return live_session(app, task, shared, ex, settings, &scope_of, started, &live, link).await;
     }
     // A saved routine runs its steps without a model; if one no longer works, the model takes over.
     let mut routine_note: Option<String> = None;
@@ -1588,14 +1587,17 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     let _guard = StopLive(live.clone());
 
     // Live session (beta): one realtime connection for the whole task, the screen streamed in.
-    if settings.live_session && task.mode == Mode::Auto {
-        match app.realtime_model() {
-            Some(m) => {
-                let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, m, None).await;
+    // With a live model chosen, the task goes into its live session: the screen streams in and
+    // each command runs as it streams out. Only without one (no OpenAI key, Only this PC, or the
+    // session cannot be reached before anything was done) does the step loop below run.
+    if task.mode == Mode::Auto {
+        if let Some(link) = app.attach_live().await {
+            let r = live_session(app, task, shared, ex, settings, &scope_of, started, &live, link).await;
+            if r.0 != "error" || ex.acted {
                 drop(cap);
                 return r;
             }
-            None => crate::util::warn("live", format!("{} live session is on but no OpenAI realtime model is available; using the step loop", task.id)),
+            crate::util::warn("live", format!("{} live session failed before acting ({}); using the step loop", task.id, clip(&r.1, 120)));
         }
     }
 
@@ -2173,123 +2175,157 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     (result.0, result.1, turn.min(max_turns))
 }
 
-pub type LiveWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// A screenshot of the working screen for a voice session, taken as the owner starts speaking
-/// (the same screen a task would start on). Returns the JPEG, how it maps, and the window title.
-pub fn pre_frame(app: &Arc<App>) -> Option<(String, crate::providers::front::PreFrame, String)> {
-    let ui = hooks::UI_HWND.load(Ordering::Relaxed);
-    let mut target = app.last_external.load(Ordering::Relaxed);
-    if target == 0 || sys::info(sys::hwnd(target)).is_none() {
-        target = sys::windows().into_iter().find(|w| w.hwnd != ui).map(|w| w.hwnd).unwrap_or(0);
-    }
-    let src = if target != 0 { sys::monitor_rect(target) } else { sys::primary_rect() };
-    let raw = capture::grab(src).ok()?;
-    let (jpeg, iw, ih) = capture::encode(&raw, None, 1024, 70).ok()?;
-    let title = sys::info(sys::hwnd(target)).map(|w| format!("{} \"{}\"", w.process, clip(&w.title, 80))).unwrap_or_else(|| "none".into());
-    Some((jpeg, crate::providers::front::PreFrame { src, iw, ih }, title))
+/// One screen frame for a live session: the picture, how it maps to the screen, and (when asked
+/// for) the controls it shows. Taken off the async threads.
+#[derive(Clone)]
+pub struct PreFrame {
+    pub jpeg: String,
+    pub src: Rect,
+    pub iw: u32,
+    pub ih: u32,
+    pub thumb: Vec<u8>,
+    pub els: Vec<El>,
+    pub target: isize,
+    /// The words that go with the picture: its size, the window in front, its controls.
+    pub text: String,
 }
 
-/// One live connection: Jarvis's own realtime connection, or a voice session handed to the task.
-enum Conn {
-    Own(futures_util::stream::SplitSink<LiveWs, tokio_tungstenite::tungstenite::Message>, futures_util::stream::SplitStream<LiveWs>),
-    Link(crate::providers::front::Link),
-}
-
-impl Conn {
-    async fn send(&mut self, v: Value) -> bool {
-        use futures_util::SinkExt;
-        match self {
-            Conn::Own(up, _) => up.send(tokio_tungstenite::tungstenite::Message::Text(v.to_string().into())).await.is_ok(),
-            Conn::Link(l) => l.out.send(v.to_string()).await.is_ok(),
+/// The working screen now (the one a task would start on). With `prev`, None when the picture has
+/// not changed since that thumbnail; with `elements`, the controls of the window in front.
+pub async fn frame_now(app: &Arc<App>, prev: Option<Vec<u8>>, elements: bool) -> Option<PreFrame> {
+    let a = app.clone();
+    let shot = tokio::task::spawn_blocking(move || {
+        let ui = hooks::UI_HWND.load(Ordering::Relaxed);
+        sys::exclude_from_capture(ui, !a.settings.read().show_jarvis_to_model);
+        let mut target = a.last_external.load(Ordering::Relaxed);
+        if target == 0 || sys::info(sys::hwnd(target)).is_none() {
+            target = sys::windows().into_iter().find(|w| w.hwnd != ui).map(|w| w.hwnd).unwrap_or(0);
         }
+        let src = if target != 0 { sys::monitor_rect(target) } else { sys::primary_rect() };
+        let raw = capture::grab(src).ok()?;
+        let thumb = capture::thumb(&raw);
+        if let Some(p) = &prev {
+            if capture::changed_frac(&thumb, p) <= 0.02 {
+                return None;
+            }
+        }
+        let (jpeg, iw, ih) = capture::encode(&raw, None, 1024, 70).ok()?;
+        let title = sys::info(sys::hwnd(target)).map(|w| format!("{} \"{}\"", w.process, clip(&w.title, 80))).unwrap_or_else(|| "none".into());
+        Some((jpeg, src, iw, ih, thumb, target, title))
+    })
+    .await
+    .ok()??;
+    let (jpeg, src, iw, ih, thumb, target, title) = shot;
+    let els = if elements && target != 0 { app.uia.snapshot(target, src).await } else { Vec::new() };
+    let map = Map { src, iw, ih, grid: false };
+    let list = element_lines(&els, &map);
+    let text = format!("Frame {iw}x{ih} px. Window in front: {title}.{}", if elements {
+        format!(" Elements (#N role \"name\" @x,y wxh):\n{}", if list.is_empty() { "none readable; use coordinates\n".to_string() } else { list })
+    } else {
+        " This frame lists no elements.".to_string()
+    });
+    Some(PreFrame { jpeg, src, iw, ih, thumb, els, target, text })
+}
+
+/// The command lines of a streaming `act` call (`{"lines":"..."}`) that have fully arrived: every
+/// line already followed by a newline, or every line once the string is closed. The JSON string is
+/// decoded as far as it has come, so each line can run while the rest of the call is still arriving.
+fn streamed_lines(args: &str) -> Vec<String> {
+    let Some(k) = args.find("\"lines\"") else { return Vec::new() };
+    let rest = &args[k + 7..];
+    let Some(q) = rest.find('"') else { return Vec::new() };
+    if !rest[..q].chars().all(|c| c == ':' || c.is_whitespace()) {
+        return Vec::new();
     }
-    /// The next event; None when the connection closed.
-    async fn recv(&mut self) -> Option<Value> {
-        use futures_util::StreamExt;
-        match self {
-            Conn::Own(_, down) => loop {
-                match down.next().await {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                        if let Ok(v) = serde_json::from_str(&t) {
-                            return Some(v);
-                        }
+    let mut s = String::new();
+    let mut it = rest[q + 1..].chars();
+    let mut closed = false;
+    let mut cut = false;
+    while let Some(c) = it.next() {
+        match c {
+            '"' => {
+                closed = true;
+                break;
+            }
+            '\\' => match it.next() {
+                Some('n') => s.push('\n'),
+                Some('t') => s.push('\t'),
+                Some('r') => {}
+                Some('u') => {
+                    let h: String = it.by_ref().take(4).collect();
+                    if h.len() < 4 {
+                        cut = true;
+                        break;
                     }
-                    Some(Ok(_)) => continue,
-                    _ => return None,
+                    if let Some(ch) = u32::from_str_radix(&h, 16).ok().and_then(char::from_u32) {
+                        s.push(ch);
+                    }
+                }
+                Some(o) => s.push(o),
+                None => {
+                    cut = true;
+                    break;
                 }
             },
-            Conn::Link(l) => l.events.recv().await,
+            c => s.push(c),
         }
     }
-    fn item_event(&self) -> &'static str {
-        match self {
-            Conn::Own(..) => "conversation.item.create",
-            Conn::Link(l) => l.item_event(),
-        }
+    let _ = cut;
+    let mut v: Vec<String> = s.split('\n').map(str::to_string).collect();
+    if !closed {
+        v.pop(); // the last piece is still arriving
     }
-    async fn close(&mut self) {
-        use futures_util::SinkExt;
-        if let Conn::Own(up, _) = self {
-            let _ = up.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
-        }
-    }
+    v
 }
 
-/// Opens a realtime connection (no conversation yet).
-pub async fn open_live(key: &str, model: &str) -> Result<LiveWs> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let mut req = format!("wss://api.openai.com/v1/realtime?model={model}").into_client_request()?;
-    req.headers_mut().insert("Authorization", format!("Bearer {key}").parse()?);
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req)).await.map_err(|_| anyhow!("no answer in 10 s"))??;
-    Ok(ws)
-}
-
-pub const LIVE_RULES: &str = "\n\nLIVE SESSION: you watch the screen continuously. New screenshots arrive as messages whenever the screen changes, even while you answer; the newest one is the truth and element numbers (#N) refer to the newest list. Act only by calling the act tool with command lines (same commands as above, one per line). After each act call you get the results, then keep going. Put done \"summary\" in your last act call. Speak to the owner with say inside act. Never report a result in the same act call that produces it (a calculation, a search, a page loading): end that call, read the result from the next screenshot, then say it.";
-
-/// The live session: a realtime connection stays open for the whole task. Screenshots go in as
-/// the screen changes (at most about two a second, and only when something moved), actions come
-/// back as `act` tool calls and run through the same gate as every other command, their results
-/// go back as the tool's output, and the model keeps watching.
-#[allow(clippy::too_many_arguments)]
-async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, scope_of: &impl Fn(isize) -> Rect, started: Instant, live: &Arc<Live>, m: Resolved, voice: Option<crate::providers::front::Link>) -> (&'static str, String, u32) {
-    let t0 = Instant::now();
-    let key = m.key.clone().unwrap_or_default();
-    let is_voice = voice.is_some();
-    let spoke_end = voice.as_ref().and_then(|l| l.spoke_end);
-    let front_id = voice.as_ref().map(|l| l.front.clone()).unwrap_or_else(|| m.model.id.clone());
-    let pre = voice.as_ref().and_then(|l| l.pre.clone());
-    let mut conn = match voice {
-        Some(link) => {
-            crate::util::info("live", format!("{} took over the {:?} voice session ({}, acting {})", task.id, link.kind, link.front, m.model.id));
-            Conn::Link(link)
-        }
-        None => {
-            // A connection opened ahead of time (when the owner clicked the box or spoke) saves 1-2 s.
-            let spare = app.live_spare.lock().take().filter(|(_, at, id)| id == &m.model.id && at.elapsed() < Duration::from_secs(25 * 60));
-            let (ws, how) = match spare {
-                Some((ws, ..)) => (ws, "ready"),
-                None => match open_live(&key, &m.model.id).await {
-                    Ok(ws) => (ws, "opened"),
-                    Err(e) => return ("error", format!("live session could not connect: {e}"), 0),
-                },
-            };
-            use futures_util::StreamExt;
-            let (up, down) = ws.split();
-            crate::util::info("live", format!("{} live session {how} with {} in {} ms", task.id, m.model.id, t0.elapsed().as_millis()));
-            let mut c = Conn::Own(up, down);
-            let system = format!("{}{LIVE_RULES}", prompt::system(false, task.mode, settings.policy));
-            let mut sess = json!({ "type": "realtime", "output_modalities": ["text"], "instructions": system, "tools": [crate::providers::front::act_tool()], "tool_choice": "auto" });
-            if let Some(l) = crate::providers::profile::tune(&m.model, settings).level {
-                sess["reasoning"] = json!({ "effort": l });
-            }
-            if !c.send(json!({ "type": "session.update", "session": sess })).await {
-                return ("error", "live session closed at once".into(), 0);
-            }
-            c
+/// Runs one streamed command line. Returns (it changed the screen, the owner took over).
+async fn live_line(app: &Arc<App>, task_id: &str, ex: &mut Exec, turn: u32, i: usize, line: &str, out: &mut Vec<String>) -> (bool, bool) {
+    let Some(parsed) = dsl::parse(line) else { return (false, false) };
+    let cmd = match parsed {
+        Ok(c) => c,
+        Err(e) => {
+            out.push(format!("\"{}\" not understood: {e}", clip(line, 60)));
+            return (false, false);
         }
     };
-    let item_ev = conn.item_event();
+    let text = describe(&cmd);
+    let on_screen = cmd.on_screen();
+    app.bus.emit("line", json!({ "run": task_id, "turn": turn, "i": i, "text": text, "status": "running" }));
+    app.overlay.send(Ov::Status(Some(format!("{}   ·   live   ·   Esc twice stops", caption(&text)))));
+    let t = Instant::now();
+    let o = ex.exec(line, cmd).await;
+    app.bus.emit("line", json!({ "run": task_id, "turn": turn, "i": i, "status": o.status.s(), "detail": o.detail, "ms": t.elapsed().as_millis() as u64 }));
+    ex.steps.push(format!("{} -> {}", clip(&text, 80), o.status.s()));
+    out.push(format!("{} -> {} {}", clip(&text, 70), o.status.s(), clip(&o.detail, 160)));
+    (on_screen && o.status == Status::Ok, o.status == Status::Interrupted)
+}
+
+pub const LIVE_RULES: &str = "\n\nLIVE SESSION: you watch the screen continuously. New screenshots arrive as messages whenever the screen changes, even while you answer; the newest one is the truth and element numbers (#N) refer to the newest list. Act only by calling the act tool with command lines (same commands as above, one per line); each line runs the moment it arrives, so put the first step first. After each act call you get the results, then keep going. Put done \"summary\" in your last act call. Speak to the owner with say inside act. Never report a result in the same act call that produces it (a calculation, a search, a page loading): end that call, read the result from the next screenshot, then say it.";
+
+/// A streaming `act` call: its arguments so far, how many of its lines have run, their results.
+#[derive(Default)]
+struct Call {
+    args: String,
+    ran: usize,
+    out: Vec<String>,
+    acted: bool,
+    stop: bool,
+}
+
+/// The live loop, Jarvis's way of working whenever a live model is chosen. The task has the hub's
+/// session: frames go in as the screen changes (with the controls they show), the model's `act`
+/// lines run the moment each one has streamed in, their results go back as the tool's output, and
+/// the owner can keep talking or typing. The checker confirms "done" before it stands.
+#[allow(clippy::too_many_arguments)]
+async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mut Exec, settings: &crate::settings::Settings, scope_of: &impl Fn(isize) -> Rect, started: Instant, live: &Arc<Live>, mut link: crate::providers::front::Link) -> (&'static str, String, u32) {
+    let t0 = Instant::now();
+    let is_voice = link.answering;
+    let spoke_end = link.spoke_end;
+    let front_id = link.front.clone();
+    let m = link.actor.clone();
+    let pre = link.pre.take();
+    let item_ev = link.item_event();
+    crate::util::info("live", format!("{} has the {:?} session ({}, acting {}), {}", task.id, link.kind, link.front, m.model.id, if is_voice { "spoken request" } else { "typed request" }));
     // One screen frame as a conversation item: the picture and the controls it shows.
     async fn frame_item(app: &Arc<App>, ex: &mut Exec, live: &Arc<Live>, scope: Rect, extra: &str, item_ev: &str) -> Option<(Value, u64, Vec<u8>)> {
         let f = live.frame()?;
@@ -2307,32 +2343,36 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     }
     let scope = scope_of(ex.target);
     *live.scope.lock() = scope;
-    let w0 = Instant::now();
-    while live.frame().map_or(true, |f| f.raw.src != scope) && w0.elapsed() < Duration::from_millis(1200) {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-    let notes = app.settings.read().notes.join(" | ");
-    let first = format!("Task: {}\n{}{}", task.text,
-        if settings.custom_instructions.trim().is_empty() { String::new() } else { format!("Owner's standing instructions: {}\n", settings.custom_instructions.trim()) },
-        if notes.is_empty() { String::new() } else { format!("Notes: {notes}\n") });
     let (mut sent_seq, mut sent_thumb);
     if is_voice {
-        // The session already has the owner's words and the screen they saw; it is answering.
+        // The session already has the owner's voice and the screen they saw, and is answering.
+        // Coordinates and #N in its first lines refer to that frame.
         if let Some(p) = &pre {
             ex.map = Map { src: p.src, iw: p.iw, ih: p.ih, grid: false };
+            if p.target == ex.target && !p.els.is_empty() {
+                ex.els = p.els.clone();
+            }
         }
         sent_seq = live.frame().map(|f| f.seq).unwrap_or(0);
-        sent_thumb = live.frame().map(|f| f.thumb.clone()).unwrap_or_default();
+        sent_thumb = pre.as_ref().map(|p| p.thumb.clone()).unwrap_or_default();
     } else {
+        let w0 = Instant::now();
+        while live.frame().map_or(true, |f| f.raw.src != scope) && w0.elapsed() < Duration::from_millis(1200) {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let notes = app.settings.read().notes.join(" | ");
+        let first = format!("Task (typed by the owner): {}\n{}{}", task.text,
+            if settings.custom_instructions.trim().is_empty() { String::new() } else { format!("Owner's standing instructions: {}\n", settings.custom_instructions.trim()) },
+            if notes.is_empty() { String::new() } else { format!("Notes: {notes}\n") });
         let Some((item, seq, th)) = frame_item(app, ex, live, scope, &first, item_ev).await else { return ("error", "Could not capture the screen.".into(), 0) };
         sent_seq = seq;
         sent_thumb = th;
-        conn.send(item).await;
-        conn.send(json!({ "type": "response.create" })).await;
+        link.send_frame(item).await;
+        link.send(json!({ "type": "response.create" })).await;
     }
     let mut sent_at = Instant::now();
     let mut responding = true;
-    let mut t_resp = spoke_end.unwrap_or_else(Instant::now);
+    let mut t_resp = spoke_end.unwrap_or(t0);
     let mut ever_acted = false;
     let mut verify_left = 2u32;
     let mut first_out: Option<u128> = None;
@@ -2341,54 +2381,60 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
     let mut idle_replies = 0u32;
     let mut steer_seen = shared.steer_seq.load(Ordering::SeqCst);
     let mut acted_in_resp = false;
+    let mut line_no = 0usize;
+    let mut calls: std::collections::HashMap<String, Call> = std::collections::HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     let result = loop {
         tokio::select! {
-            msg = conn.recv() => {
+            msg = link.recv() => {
                 let Some(v) = msg else { break ("error", "The live session closed.".to_string()) };
                 match v["type"].as_str().unwrap_or("") {
                     "response.output_text.delta" => {
                         first_out.get_or_insert(t_resp.elapsed().as_millis());
                         said.push_str(v["delta"].as_str().unwrap_or(""));
                     }
-                    "response.function_call_arguments.delta" => { first_out.get_or_insert(t_resp.elapsed().as_millis()); }
-                    "response.function_call_arguments.done" => {
-                        if !ever_acted {
-                            // Voice: end of speech to the first action, the number that matters.
-                            let ms = t_resp.elapsed().as_millis() as u64;
-                            crate::providers::caps::record_latency(m.spec.id, &front_id, ms);
-                            crate::util::info("live", format!("{} first action {ms} ms after {}", task.id, if is_voice { "the owner stopped speaking" } else { "the request" }));
+                    kind @ ("response.function_call_arguments.delta" | "response.function_call_arguments.done") => {
+                        first_out.get_or_insert(t_resp.elapsed().as_millis());
+                        let done = kind.ends_with("done");
+                        let key = v["item_id"].as_str().or_else(|| v["call_id"].as_str()).unwrap_or("call").to_string();
+                        let mut c = calls.remove(&key).unwrap_or_default();
+                        if done {
+                            c.args = v["arguments"].as_str().unwrap_or("").to_string();
+                        } else {
+                            c.args.push_str(v["delta"].as_str().unwrap_or(""));
                         }
-                        ever_acted = true;
-                        if let Some(h) = shared.heard() { ex.task_text = h; }
-                        acted_in_resp = true;
+                        // Each line runs as soon as it has fully arrived.
+                        let lines = streamed_lines(&c.args);
+                        while c.ran < lines.len() && !c.stop {
+                            let line = lines[c.ran].clone();
+                            c.ran += 1;
+                            if line.trim().is_empty() { continue; }
+                            if !ever_acted {
+                                // End of speech (or of the request) to the first command running.
+                                let ms = t_resp.elapsed().as_millis() as u64;
+                                crate::providers::caps::record_latency(m.spec.id, &front_id, ms);
+                                crate::util::info("live", format!("{} first command running {ms} ms after {}", task.id, if is_voice { "the owner stopped speaking" } else { "the request" }));
+                                ever_acted = true;
+                            }
+                            if let Some(h) = shared.heard() { ex.task_text = h; }
+                            acted_in_resp = true;
+                            let (acted, took_over) = live_line(app, &task.id, ex, turns + 1, line_no, &line, &mut c.out).await;
+                            line_no += 1;
+                            c.acted |= acted;
+                            c.stop |= took_over;
+                        }
+                        if !done {
+                            calls.insert(key, c);
+                            continue;
+                        }
                         let call_id = v["call_id"].as_str().unwrap_or("").to_string();
-                        let args: Value = serde_json::from_str(v["arguments"].as_str().unwrap_or("{}")).unwrap_or_default();
-                        let lines = args["lines"].as_str().unwrap_or("").to_string();
-                        crate::util::info("live", format!("{} act after {} ms: {} line(s)", task.id, first_out.unwrap_or(0), lines.lines().count()));
-                        let mut out: Vec<String> = Vec::new();
-                        let mut acted = false;
-                        for (i, line) in lines.lines().enumerate() {
-                            let Some(parsed) = dsl::parse(line) else { continue };
-                            let cmd = match parsed { Ok(c) => c, Err(e) => { out.push(format!("\"{}\" not understood: {e}", clip(line, 60))); continue } };
-                            let text = describe(&cmd);
-                            let on_screen = cmd.on_screen();
-                            app.bus.emit("line", json!({ "run": task.id, "turn": turns + 1, "i": i, "text": text, "status": "running" }));
-                            app.overlay.send(Ov::Status(Some(format!("{}   ·   live   ·   Esc twice stops", caption(&text)))));
-                            let t = Instant::now();
-                            let o = ex.exec(line, cmd).await;
-                            app.bus.emit("line", json!({ "run": task.id, "turn": turns + 1, "i": i, "status": o.status.s(), "detail": o.detail, "ms": t.elapsed().as_millis() as u64 }));
-                            ex.steps.push(format!("{} -> {}", clip(&text, 80), o.status.s()));
-                            out.push(format!("{} -> {} {}", clip(&text, 70), o.status.s(), clip(&o.detail, 160)));
-                            acted |= on_screen && o.status == Status::Ok;
-                            if o.status == Status::Interrupted { break; }
-                        }
+                        crate::util::info("live", format!("{} act call finished after {} ms: {} line(s) ran as they streamed in", task.id, first_out.unwrap_or(0), c.ran));
+                        let mut out = c.out;
                         out.extend(ex.results.drain(..).map(|r| clip(&r, 4000)));
-                        let output = json!({ "type": item_ev, "item": { "type": "function_call_output", "call_id": call_id, "output": out.join("\n") } });
-                        conn.send(output).await;
+                        link.send(json!({ "type": item_ev, "item": { "type": "function_call_output", "call_id": call_id, "output": out.join("\n") } })).await;
                         if ex.done.is_some() { continue; }
                         // Wait for the screen to answer the actions, then send what it shows now.
-                        if acted {
+                        if c.acted {
                             let ts = Instant::now();
                             while ts.elapsed() < Duration::from_millis(700) {
                                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -2396,7 +2442,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                             }
                         }
                         if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "After your actions: ", item_ev).await {
-                            conn.send(item).await;
+                            link.send_frame(item).await;
                             sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                         }
                     }
@@ -2410,15 +2456,13 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         let audio = u.pointer("/input_token_details/audio_tokens").and_then(Value::as_u64).unwrap_or(0);
                         if audio > 0 {
                             let (ain, _) = crate::providers::realtime_audio_price(&front_id);
-                            let usd = audio as f64 * ain / 1e6;
-                            let mut c = app.cost.lock();
-                            c.session_usd += usd;
+                            app.cost.lock().session_usd += audio as f64 * ain / 1e6;
                         }
                         if inp + outp > 0 { app.add_usage(&m.model, inp.saturating_sub(cached).saturating_sub(audio), cached, outp, false); }
                         app.bus.emit("turn_end", json!({ "run": task.id, "turn": turns, "first_token_ms": first_out, "total_ms": t_resp.elapsed().as_millis() as u64 }));
                         crate::util::info("live", format!("{} response {turns}: first output {} ms, total {} ms", task.id, first_out.map(|f| f.to_string()).unwrap_or("-".into()), t_resp.elapsed().as_millis()));
                         if let Some(s) = ex.done.take() {
-                            // The checker looks at the screen before "done" stands, as in the step loop.
+                            // The checker looks at the screen before "done" stands.
                             let checker = if settings.verify_done && verify_left > 0 && ever_acted { app.resolve(&settings.router) } else { None };
                             if let Some(ck) = checker {
                                 let asked = shared.heard().unwrap_or_else(|| task.text.clone());
@@ -2427,11 +2471,11 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                                     crate::util::warn("live", format!("{} done refused by the checker: {}", task.id, clip(&why, 120)));
                                     app.bus.emit("notice", json!({ "text": format!("Not done yet: {}", clip(&why, 100)) }));
                                     if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), &format!("Not done yet: {why}. The owner asked: {asked}. Finish it, then read the result from the screen. "), item_ev).await {
-                                        conn.send(item).await;
+                                        link.send_frame(item).await;
                                         sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                                     }
                                     said.clear(); acted_in_resp = false; first_out = None; t_resp = Instant::now(); responding = true;
-                                    conn.send(json!({ "type": "response.create" })).await;
+                                    link.send(json!({ "type": "response.create" })).await;
                                     continue;
                                 }
                             }
@@ -2440,27 +2484,27 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         if !said.trim().is_empty() {
                             app.bus.emit("say", json!({ "run": task.id, "text": said.trim() }));
                         }
-                        // Voice: a question answered in words, or nothing that asked for work.
-                        if is_voice && !ever_acted {
+                        // A question answered in words, or nothing that asked for work.
+                        if !ever_acted {
                             let s = said.trim();
-                            break ("done", if s.is_empty() { "Heard nothing to do.".into() } else { clip(s, 300) });
+                            break ("done", if s.is_empty() { if is_voice { "Heard nothing to do.".into() } else { "Nothing to do.".into() } } else { clip(s, 300) });
                         }
                         if acted_in_resp { idle_replies = 0 } else { idle_replies += 1 }
                         if idle_replies >= 2 {
-                            break (if said.trim().is_empty() { "error" } else { "done" }, if said.trim().is_empty() { "The live session stopped acting.".into() } else { clip(said.trim(), 300) });
+                            break (if said.trim().is_empty() { "error" } else { "done" }, if said.trim().is_empty() { "The live model stopped acting.".into() } else { clip(said.trim(), 300) });
                         }
                         said.clear();
                         acted_in_resp = false;
                         first_out = None;
                         t_resp = Instant::now();
                         responding = true;
-                        conn.send(json!({ "type": "response.create" })).await;
+                        link.send(json!({ "type": "response.create" })).await;
                     }
                     "error" => {
                         let msg = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
-                        if msg.contains("active response") { continue; }
+                        if msg.contains("active response") || msg.contains("not found") { continue; }
                         crate::util::error("live", format!("{}: {}", task.id, clip(&msg, 200)));
-                        break ("error", format!("Live session: {}", clip(&msg, 200)));
+                        break ("error", format!("Live model: {}", clip(&msg, 200)));
                     }
                     _ => {}
                 }
@@ -2472,7 +2516,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 if settings.cost_cap_usd > 0.0 && app.cost.lock().session_usd >= settings.cost_cap_usd { break ("stopped", "Stopped: spending cap reached.".into()); }
                 // The owner took over: cancel the answer in progress, wait until they are done.
                 if ex.interrupted() {
-                    conn.send(json!({ "type": "response.cancel" })).await;
+                    link.send(json!({ "type": "response.cancel" })).await;
                     ex.held.lock().release_all();
                     app.bus.emit("paused", json!({ "run": task.id, "reason": "you took over" }));
                     let w = Instant::now();
@@ -2480,20 +2524,19 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                     ex.int_seen = hooks::INTERRUPTS.load(Ordering::SeqCst);
                     app.bus.emit("resumed", json!({ "run": task.id }));
                     if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The owner used the mouse or keyboard; your last answer was cancelled. Look again: ", item_ev).await {
-                        conn.send(item).await;
+                        link.send_frame(item).await;
                         sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                     }
-                    if !responding { conn.send(json!({ "type": "response.create" })).await; responding = true; t_resp = Instant::now(); }
+                    if !responding { link.send(json!({ "type": "response.create" })).await; responding = true; t_resp = Instant::now(); }
                     continue;
                 }
-                // The owner added words: they go in at once and the model answers again.
+                // The owner typed more: it goes in at once and the model answers again.
                 if shared.steer_seq.load(Ordering::SeqCst) != steer_seen {
                     steer_seen = shared.steer_seq.load(Ordering::SeqCst);
                     let words = shared.steering.lock().last().cloned().unwrap_or_default();
-                    let item = json!({ "type": item_ev, "item": { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": format!("The owner added: {words}") } ] } });
-                    conn.send(item).await;
-                    conn.send(json!({ "type": "response.cancel" })).await;
-                    conn.send(json!({ "type": "response.create" })).await;
+                    link.send(json!({ "type": item_ev, "item": { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": format!("The owner added: {words}") } ] } })).await;
+                    link.send(json!({ "type": "response.cancel" })).await;
+                    link.send(json!({ "type": "response.create" })).await;
                     responding = true; t_resp = Instant::now();
                     continue;
                 }
@@ -2502,7 +2545,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 if let Some(f) = live.frame() {
                     if f.seq != sent_seq && sent_at.elapsed() > Duration::from_millis(500) && capture::changed_frac(&f.thumb, &sent_thumb) > 0.02 {
                         if let Some((item, seq, th)) = frame_item(app, ex, live, scope_of(ex.target), "The screen changed: ", item_ev).await {
-                            conn.send(item).await;
+                            link.send_frame(item).await;
                             crate::util::debug("live", format!("{} frame #{seq} streamed in", task.id));
                             sent_seq = seq; sent_thumb = th; sent_at = Instant::now();
                         }
@@ -2511,12 +2554,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
             }
         }
     };
-    conn.close().await;
-    // The next task gets a fresh connection, opened now while the owner reads the result.
-    if !is_voice {
-        app.prepare_live();
-    }
-    crate::util::info("live", format!("{} live session closed after {turns} response(s) in {:.1} s", task.id, t0.elapsed().as_secs_f64()));
+    crate::util::info("live", format!("{} finished with the live session after {turns} response(s) in {:.1} s", task.id, t0.elapsed().as_secs_f64()));
     (result.0, result.1, turns)
 }
 

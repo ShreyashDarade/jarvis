@@ -116,9 +116,6 @@ pub struct Settings {
     /// Live voice ends an utterance after 300 ms of silence instead of 450 ms (measured: final
     /// words 0.24 s after you stop instead of 0.41 s; a long pause may split a sentence).
     pub quick_endpoint: bool,
-    /// Live session (beta): one realtime connection per task; the screen streams in as it
-    /// changes and actions stream out, instead of one request per step.
-    pub live_session: bool,
     /// Every display in one picture instead of the working one.
     pub all_displays: bool,
     /// Use only models and voices that run on this PC: no screenshots, audio or text leave it.
@@ -156,7 +153,6 @@ impl Default for Settings {
             fast_mode: true,
             workspace: String::new(),
             all_displays: false,
-            live_session: false,
             ws_mode: true,
             quick_endpoint: false,
             update_url: String::new(),
