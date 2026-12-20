@@ -1445,6 +1445,13 @@ pub async fn run(app: Arc<App>, mut task: Task, shared: Arc<RunShared>) {
     };
 
     let (status, summary, turns) = run_inner(&app, &task, &shared, &mut ex, &settings, actor, scope_of, started, voice).await;
+    // A "done" that says it is not finished is reported as not done.
+    let status = if status == "done" && admits_unfinished(&summary) {
+        crate::util::warn("task", format!("{} reported as not done: its summary says the work is unfinished", task.id));
+        "error"
+    } else {
+        status
+    };
     memory::clear_checkpoint();
     memory::record(&memory::Entry {
         id: task.id.clone(),
@@ -2216,6 +2223,15 @@ async fn run_inner(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: &mu
     (result.0, result.1, turn.min(max_turns))
 }
 
+/// A "done" whose own words say the work is not finished ("the drawing is not complete",
+/// "I couldn't ...", "partially done"): it does not count as done.
+pub fn admits_unfinished(summary: &str) -> bool {
+    let s = summary.to_lowercase();
+    ["not complete", "incomplete", "not finished", "unfinished", "couldn't", "could not", "can't", "cannot", "unable to", "partially", "partial ", "not done", "failed to", "didn't manage", "did not manage", "gave up", "not able to", "isn't complete", "is not complete", "only started", "started the"]
+        .iter()
+        .any(|p| s.contains(p))
+}
+
 /// The open window of the app `target` names, when `open` would start a second copy of it: the
 /// program's name matches, or the window title ends with the app's name ("chessboard.png - Paint").
 /// Websites, files, folders and Settings pages always open.
@@ -2573,6 +2589,11 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                         app.bus.emit("turn_end", json!({ "run": task.id, "turn": turns, "first_token_ms": first_out, "total_ms": t_resp.elapsed().as_millis() as u64 }));
                         crate::util::info("live", format!("{} response {turns}: first output {} ms, total {} ms", task.id, first_out.map(|f| f.to_string()).unwrap_or("-".into()), t_resp.elapsed().as_millis()));
                         if let Some(s) = ex.done.take() {
+                            // The model's own words say it is not finished: the stronger backup takes over.
+                            if ever_acted && admits_unfinished(&s) {
+                                crate::util::warn("live", format!("{} said done but not finished: {}", task.id, clip(&s, 120)));
+                                break ("escalate", format!("it stopped and said: {}", clip(&s, 200)));
+                            }
                             // The checker looks at the screen before "done" stands.
                             let checker = if settings.verify_done && verify_left > 0 && ever_acted { app.resolve(&settings.router) } else { None };
                             if let Some(ck) = checker {
