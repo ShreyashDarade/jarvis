@@ -78,6 +78,13 @@ impl Link {
     pub async fn send(&self, v: Value) -> bool {
         self.out.send(v.to_string()).await.is_ok()
     }
+    /// Stops the answer in progress. GPT-Live has no such event (its client events are listed in
+    /// its error for an unknown type): there the answer runs out and the next request follows it.
+    pub async fn cancel(&self) {
+        if self.kind == Kind::Realtime {
+            let _ = self.out.send(json!({ "type": "response.cancel" }).to_string()).await;
+        }
+    }
     /// The next event; None when the session closed.
     pub async fn recv(&mut self) -> Option<Value> {
         self.events.recv().await
@@ -437,6 +444,12 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                 let Message::Text(t) = msg else { continue };
                 let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                 let ty = v["type"].as_str().unwrap_or("").to_string();
+                if ty == "session.closed" {
+                    info("live", format!("the live model closed the session ({}); it reopens on the next request", v["reason"].as_str().unwrap_or("no reason given")));
+                    sess = None;
+                    route = None;
+                    continue;
+                }
                 // The owner's words, shown as they are recognised.
                 if ty.ends_with("input_audio_transcription.delta") || ty == "session.input_transcript.delta" {
                     heard.push_str(v["delta"].as_str().unwrap_or(""));
@@ -498,6 +511,12 @@ async fn run(app: Arc<App>, kind: Kind, front: Resolved, mut rx: mpsc::Receiver<
                         let f = crate::agent::runner::frame_now(&a, prev, false).await;
                         let _ = t.send((f, false)).await;
                     });
+                }
+                // GPT-Live closes a session after about 33 s with no audio ("expired"). While a task
+                // holds it with the microphone off (a typed request), silence keeps it open; idle,
+                // it may expire and reopens on the next request (about 0.3 s).
+                if kind == Kind::Live && !mic_on && route.is_some() && sess.is_some() {
+                    send!(audio_event(kind, &[0u8; 16_800]));
                 }
                 if !mic_on && route.is_none() && sess.is_some() && last_used.elapsed() > IDLE_CLOSE {
                     info("live", "closing the idle live session");

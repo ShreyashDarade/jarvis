@@ -2502,7 +2502,12 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                     }
                     "error" => {
                         let msg = v["error"]["message"].as_str().unwrap_or("unknown error").to_string();
-                        if msg.contains("active response") || msg.contains("not found") { continue; }
+                        // Not fatal: an answer already running, an old frame already gone, or an
+                        // event this kind of session does not take.
+                        if msg.contains("active response") || msg.contains("not found") || msg.contains("Invalid value") {
+                            crate::util::warn("live", format!("{}: {}", task.id, clip(&msg, 160)));
+                            continue;
+                        }
                         crate::util::error("live", format!("{}: {}", task.id, clip(&msg, 200)));
                         break ("error", format!("Live model: {}", clip(&msg, 200)));
                     }
@@ -2516,7 +2521,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                 if settings.cost_cap_usd > 0.0 && app.cost.lock().session_usd >= settings.cost_cap_usd { break ("stopped", "Stopped: spending cap reached.".into()); }
                 // The owner took over: cancel the answer in progress, wait until they are done.
                 if ex.interrupted() {
-                    link.send(json!({ "type": "response.cancel" })).await;
+                    link.cancel().await;
                     ex.held.lock().release_all();
                     app.bus.emit("paused", json!({ "run": task.id, "reason": "you took over" }));
                     let w = Instant::now();
@@ -2535,7 +2540,7 @@ async fn live_session(app: &Arc<App>, task: &Task, shared: &Arc<RunShared>, ex: 
                     steer_seen = shared.steer_seq.load(Ordering::SeqCst);
                     let words = shared.steering.lock().last().cloned().unwrap_or_default();
                     link.send(json!({ "type": item_ev, "item": { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": format!("The owner added: {words}") } ] } })).await;
-                    link.send(json!({ "type": "response.cancel" })).await;
+                    link.cancel().await;
                     link.send(json!({ "type": "response.create" })).await;
                     responding = true; t_resp = Instant::now();
                     continue;
