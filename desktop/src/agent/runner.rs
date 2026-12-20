@@ -1353,7 +1353,10 @@ pub async fn run(app: Arc<App>, mut task: Task, shared: Arc<RunShared>) {
     let started = Instant::now();
     let voice = task.voice.take();
     let usd0 = app.cost.lock().session_usd;
-    memory::checkpoint(&json!({ "id": task.id, "text": task.text, "mode": task.mode, "target": task.target, "started": crate::util::now_ms(), "steps": [] }));
+    // A spoken task's text is a placeholder until its words arrive: there is nothing to resume yet.
+    if voice.is_none() {
+        memory::checkpoint(&json!({ "id": task.id, "text": task.text, "mode": task.mode, "target": task.target, "started": crate::util::now_ms(), "steps": [] }));
+    }
     let settings = app.settings.read().clone();
     let mode = task.mode;
     let ui = hooks::UI_HWND.load(Ordering::Relaxed);
