@@ -135,6 +135,12 @@ async fn set_role(State(app): S, Json(b): Json<RoleBody>) -> Response {
     if !fits {
         return bad(StatusCode::BAD_REQUEST, "that model cannot fill this role");
     }
+    // The backup takes over when the acting model fails, so it has to be a different model
+    // (otherwise Jarvis would replace it on its own later).
+    let actor = app.settings.read().actor.clone();
+    if b.role == "fallback" && actor == c {
+        return bad(StatusCode::BAD_REQUEST, "the backup has to be a different model from Acts: it takes over when Acts fails");
+    }
     if let Some(why) = app.catalog.read().get(&b.provider).and_then(|p| p.blocked.clone()) {
         return bad(StatusCode::CONFLICT, &format!("{} refuses calls: {why}", r.spec.name));
     }
@@ -142,7 +148,12 @@ async fn set_role(State(app): S, Json(b): Json<RoleBody>) -> Response {
     {
         let mut s = app.settings.write();
         match b.role.as_str() {
-            "actor" => s.actor = c,
+            "actor" => {
+                if s.fallback == c {
+                    s.fallback = s.actor.clone();
+                }
+                s.actor = c
+            }
             "fallback" => s.fallback = c,
             "router" => s.router = c,
             "stt" => s.stt = c,
@@ -267,8 +278,11 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
         }
         s.save();
     }
-    // Local only changes which models may fill the roles.
+    // Local only changes which models may fill the roles; a model given a role here gets the
+    // same call check as one picked on the Models page, so a key with no credit is caught.
     app.ensure_defaults();
+    let me = app.clone();
+    tokio::spawn(async move { me.check_roles().await });
     app.prepare_live();
     app.bus.emit("state", app.state_json());
     Json(app.state_json())

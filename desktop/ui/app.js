@@ -461,6 +461,8 @@ function rolesRender(target = "roles") {
         grid.innerHTML = "";
         for (const m of sorted) {
           if (curM && m.provider === curM.provider && m.id === curM.id) continue;
+          // The backup must differ from the acting model.
+          if (key === "fallback" && st.roles.actor && m.provider === st.roles.actor.provider && m.id === st.roles.actor.model) continue;
           if (words.some((w) => !(m.id + " " + m.pname + " " + (m.profile?.kind || "")).toLowerCase().includes(w))) continue;
           grid.insertAdjacentHTML("beforeend", cardHtml(m, key, false));
           wireCard(grid.lastElementChild, m, key);

@@ -263,7 +263,19 @@ impl App {
                         me.bus.emit("notice", json!({ "text": "Escape twice: stopped." }));
                     }
                     hooks::HookEvent::Interrupt(why) => {
-                        crate::util::warn("takeover", format!("owner input ({why}) while a task ran: turn cancelled, held input released"));
+                        // Every mouse move during a takeover is an event: log the first, then at
+                        // most one line every 2 s with how many more came.
+                        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        static MORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let now = now_ms();
+                        if now.saturating_sub(LAST.load(Ordering::Relaxed)) >= 2000 {
+                            LAST.store(now, Ordering::Relaxed);
+                            let more = MORE.swap(0, Ordering::Relaxed);
+                            crate::util::warn("takeover", format!("owner input ({why}) while a task ran: turn cancelled, held input released{}",
+                                if more > 0 { format!(" ({more} more input events in the last 2 s)") } else { String::new() }));
+                        } else {
+                            MORE.fetch_add(1, Ordering::Relaxed);
+                        }
                         me.bus.emit("takeover", json!({ "by": why }))
                     }
                 }
