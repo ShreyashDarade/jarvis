@@ -102,20 +102,3 @@ async fn sse_text(resp: reqwest::Response, pick: impl Fn(&Value) -> Option<Strin
     Ok(out.trim().to_string())
 }
 
-/// Starts a text-to-speech request and returns the streaming response (MP3).
-pub async fn speak(http: &reqwest::Client, s: &Spec, key: &str, model: &str, text: &str) -> Result<reqwest::Response> {
-    let base = base_url(s);
-    let resp = http
-        .post(format!("{base}/audio/speech"))
-        .bearer_auth(key)
-        .json(&json!({ "model": model, "input": crate::util::clip(text, 1500), "voice": "alloy", "response_format": "mp3" }))
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(|e| anyhow!(short_err(&e)))?;
-    if !resp.status().is_success() {
-        let st = resp.status().as_u16();
-        return Err(anyhow!("{} {st}: {}", s.name, error_message(&resp.text().await.unwrap_or_default())));
-    }
-    Ok(resp)
-}

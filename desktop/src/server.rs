@@ -3,7 +3,6 @@
 use crate::app::{App, UiCmd};
 use crate::providers;
 use crate::settings::{Mode, RoleChoice, Speed};
-use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -14,7 +13,6 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const INDEX: &str = include_str!("../ui/index.html");
@@ -235,9 +233,6 @@ async fn set_settings(State(app): S, Json(v): Json<Value>) -> Json<Value> {
         if let Some(b) = v.get("risk_check").and_then(Value::as_bool) {
             s.risk_check = b;
         }
-        if let Some(b) = v.get("speak_replies").and_then(Value::as_bool) {
-            s.speak_replies = b;
-        }
         if let Some(n) = v.get("max_turns").and_then(Value::as_u64) {
             s.max_turns = n.clamp(1, 60) as u32;
         }
@@ -396,27 +391,6 @@ async fn transcribe(State(app): S, headers: HeaderMap, body: axum::body::Bytes) 
             crate::util::error("voice", format!("transcription failed: {e}"));
             bad(StatusCode::BAD_GATEWAY, e.to_string())
         }
-    }
-}
-
-/// Text-to-speech, streamed straight through as MP3 so playback starts at once. With no voice
-/// model (or local only) a Windows voice on this PC speaks it.
-async fn speak(State(app): S, Query(q): Query<HashMap<String, String>>) -> Response {
-    let text = q.get("q").cloned().unwrap_or_default();
-    let choice = app.settings.read().tts.clone();
-    let cloud = app.resolve(&choice).filter(|r| r.key.is_some());
-    let Some(r) = cloud else {
-        let t = crate::util::clip(&text, 1200);
-        return match tokio::task::spawn_blocking(move || crate::win::speech::synthesize(&t, None)).await {
-            Ok(Ok(wav)) => ([(header::CONTENT_TYPE, "audio/wav"), (header::CACHE_CONTROL, "no-store")], wav).into_response(),
-            Ok(Err(e)) => bad(StatusCode::BAD_GATEWAY, format!("Windows voice: {e}")),
-            Err(e) => bad(StatusCode::BAD_GATEWAY, e.to_string()),
-        };
-    };
-    let key = r.key.clone().unwrap_or_default();
-    match providers::voice::speak(&app.http, r.spec, &key, &r.model.id, &text).await {
-        Ok(resp) => ([(header::CONTENT_TYPE, "audio/mpeg"), (header::CACHE_CONTROL, "no-store")], Body::from_stream(resp.bytes_stream())).into_response(),
-        Err(e) => bad(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
@@ -743,7 +717,6 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {
         .route("/api/warm", post(warm))
         .route("/api/ui-log", post(ui_log))
         .route("/api/voice", post(transcribe))
-        .route("/api/speak", get(speak))
         .route("/api/window", post(window))
         .route("/api/history", get(history).delete(clear_history))
         .route("/api/routines", post(save_routine).delete(delete_routine))

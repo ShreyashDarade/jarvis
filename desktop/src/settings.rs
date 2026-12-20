@@ -173,13 +173,16 @@ impl Settings {
     }
     pub fn load() -> Self {
         let path = data_dir().join("settings.json");
-        match std::fs::read_to_string(&path) {
+        let mut s: Self = match std::fs::read_to_string(&path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
                 crate::util::error("settings", format!("settings unreadable, using defaults: {e}"));
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        // Replies are text only: nothing is ever spoken aloud (an older setup could turn it on).
+        s.speak_replies = false;
+        s
     }
     pub fn save(&self) {
         let path = data_dir().join("settings.json");

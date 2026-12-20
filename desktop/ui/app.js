@@ -213,18 +213,10 @@ function onRunEnd(d) {
   $("strip-meta").textContent = `${ok ? "done" : d.status} · ${d.seconds.toFixed(1)} s · ${d.turns} turn${d.turns === 1 ? "" : "s"} · session ${money(d.session_usd)}`;
   stripShow(true);
   stripShow.h = setTimeout(() => { if (!S.run) stripShow(false); }, ok ? 7000 : 12000);
-  // Speak once: the model's own spoken line if it gave one, else the summary.
-  if (ok && d.summary && !S.said) speak(d.summary);
   if (!ok && S.view === "console") toast(d.summary, 6000);
 }
 
 // ---------- voice (provider APIs; microphone captured here) ----------
-async function speak(text) {
-  const st = S.state;
-  // Without a voice model the server speaks with a Windows voice on this PC.
-  if (!st?.settings?.speak_replies || !text) return;
-  try { await new Audio(`/api/speak?t=${TOKEN}&q=${encodeURIComponent(text.slice(0, 1200))}`).play(); } catch {}
-}
 function wav(chunks, rate) {
   const n = chunks.reduce((a, c) => a + c.length, 0);
   const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
@@ -356,7 +348,6 @@ const ROLES = [
   ["fallback", "Backup", "Takes over if the first model fails."],
   ["router", "Checks", "Confirms done and rates risky steps."],
   ["stt", "Live model", "Hears you and watches the screen in one open session; acts as you speak or type."],
-  ["tts", "Speaks", "Reads replies aloud (off unless you turn it on)."],
 ];
 const KIND = {
   realtime: ["Hears and sees", "Your voice and the screen stream into it continuously; it acts itself, each command running as it streams out."],
@@ -549,8 +540,6 @@ function settingsRender() {
   num("max-turns", "max_turns"); num("max-seconds", "max_seconds"); num("cost-warn", "cost_warn_usd"); num("cost-cap", "cost_cap_usd"); num("image-edge", "image_edge");
   $("show-jarvis").checked = s.show_jarvis_to_model; $("show-jarvis").onchange = (e) => saveSettings({ show_jarvis_to_model: e.target.checked });
   $("fast-mode").checked = s.fast_mode; $("fast-mode").onchange = (e) => saveSettings({ fast_mode: e.target.checked });
-  $("speak-replies").checked = s.speak_replies; $("speak-replies").onchange = (e) => saveSettings({ speak_replies: e.target.checked });
-  $("voice-help").textContent = st.role_labels.tts ? `Spoken with ${st.role_labels.tts.model}.` : st.windows_voices?.length ? `Spoken with the Windows voice ${st.windows_voices[0]} on this PC.` : "Replies show as text.";
   const tog = (id, key) => { $(id).checked = !!s[key]; $(id).onchange = (e) => saveSettings({ [key]: e.target.checked }); };
   tog("ws-mode", "ws_mode"); tog("quick-endpoint", "quick_endpoint");
   tog("verify-done", "verify_done"); tog("risk-check", "risk_check"); tog("all-displays", "all_displays"); tog("local-only", "local_only");
@@ -746,7 +735,6 @@ $("setup-next").onclick = async () => {
   if (S.step < SETUP_LAST) return setupStep(S.step + 1);
   const b = $("setup-next"); b.disabled = true;
   try {
-    await api("/api/settings", "POST", { speak_replies: $("p-speak").checked }).catch(() => {});
     S.state = await api("/api/setup", "POST", { allow_consequential: $("p-cons").checked, allow_commands: $("p-cmd").checked, send_sensitive_windows: $("p-secret").checked });
     render(); setView("pill"); toHost("compact");
     // Installed during setup: carry on from the installed copy, so the tray and start-up use it.
@@ -803,7 +791,7 @@ function connect() {
       case "line": onLine(data); break;
       case "turn_end": if (data.first_token_ms != null) $("st-ttft").textContent = data.first_token_ms + " ms"; break;
       case "run_end": onRunEnd(data); if (!$("console").hidden) historyLoad(); break;
-      case "say": { const li = document.createElement("li"); li.className = "said"; li.textContent = data.text; feedAdd(li); S.said = true; stripNow(data.text, "said"); stripShow(true); speak(data.text); if (S.view === "console") toast(data.text, 6000); break; }
+      case "say": { const li = document.createElement("li"); li.className = "said"; li.textContent = data.text; feedAdd(li); S.said = true; stripNow(data.text, "said"); stripShow(true); if (S.view === "console") toast(data.text, 6000); break; }
       case "cost": $("meter").textContent = money(data.cost.session_usd); $("st-tok").textContent = `${data.last.input + data.last.cached} in · ${data.last.output} out`; if (S.state) S.state.cost = data.cost; break;
       case "takeover": if (S.run) { status("paused", "you have control"); stripNow("Paused: you have control. Jarvis carries on when you stop.", "running"); } break;
       case "paused": status("paused", "you have control"); break;
